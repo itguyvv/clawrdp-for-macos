@@ -5,6 +5,12 @@
 //!        `CLAWTANK_PASSWORD=… cargo run --example probe -- <host:port> <user> WxH --egfx SECONDS`
 //! The second form joins the Graphics Pipeline and prints H.264 frames/s and kbit/s once per
 //! second (the live ScreenCaptureKit → VideoToolbox → EGFX path), plus totals.
+//!        `… probe <host:port> <user> WxH --egfx-audio SECONDS`
+//! Same as `--egfx`, with audio playback enabled too; prints audio kbit/s, peak PCM and EGFX
+//! frames per second (used to verify audio while the virtual display is created).
+//!        `… probe <host:port> <user> WxH --mobile SECONDS`
+//! Joins the Graphics Pipeline like the Windows App on Android/iOS (`AVC_DISABLED`), checks
+//! the server confirms the flag and streams ClearCodec tiles instead of H.264.
 //!        `CLAWTANK_PASSWORD=… cargo run --example probe -- <host:port> <user> WxH --input-demo OUTDIR`
 //! The third form drives the Mac like a user: clicks the screen centre, types "clawtank!" and
 //! "é", scrolls down 3 notches, middle-clicks, and saves every cursor shape received to OUTDIR.
@@ -66,6 +72,14 @@ async fn main() -> anyhow::Result<()> {
     if args.get(3).map(String::as_str) == Some("--audio") {
         let seconds = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(4);
         return audio_demo(addr, user, &password, width, height, seconds).await;
+    }
+    if args.get(3).map(String::as_str) == Some("--egfx-audio") {
+        let seconds = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(6);
+        return egfx_audio_demo(addr, user, &password, width, height, seconds).await;
+    }
+    if args.get(3).map(String::as_str) == Some("--mobile") {
+        let seconds = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(5);
+        return mobile_demo(addr, user, &password, width, height, seconds).await;
     }
     if args.get(3).map(String::as_str) == Some("--input-demo") {
         let out_dir = args.get(4).cloned().unwrap_or_else(|| ".".to_owned());
@@ -382,6 +396,137 @@ async fn resize_demo(
         }
     }
     anyhow::bail!("timed out (resize requested: {})", resized_at.is_some())
+}
+
+/// Joins EGFX and audio together: the EGFX session makes the host create/prepare the virtual
+/// display, while the audio channel checks that system sound keeps arriving across it.
+async fn egfx_audio_demo(
+    addr: std::net::SocketAddr,
+    user: &str,
+    password: &str,
+    width: u16,
+    height: u16,
+    seconds: u64,
+) -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let recorder = client::EgfxRecorder::default();
+    let (bytes, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let probe = AudioProbe {
+        bytes: Arc::clone(&bytes),
+        peak: Arc::clone(&peak),
+        formats: vec![ironrdp_rdpsnd::pdu::AudioFormat {
+            format: ironrdp_rdpsnd::pdu::WaveFormat::PCM,
+            n_channels: 2,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 192_000,
+            n_block_align: 4,
+            bits_per_sample: 16,
+            data: None,
+        }],
+    };
+    let mut config = client::client_config(user, password, width, height);
+    config.enable_audio_playback = true;
+    let (result, mut session, _) =
+        client::connect_with_channels(addr, config, Some(&recorder), move |c| {
+            c.attach_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(probe)));
+        })
+        .await?;
+    let (w, h) = (result.desktop_size.width, result.desktop_size.height);
+    println!("connected with EGFX + audio ({w}x{h} desktop); listening {seconds} s");
+    let start = Instant::now();
+    let (mut last_audio, mut last_video, mut last_frames, mut tick) = (0u64, 0u64, 0u64, 1u64);
+    client::pump_until(result, &mut session, Duration::from_secs(seconds), || {
+        if start.elapsed() >= Duration::from_secs(tick) {
+            let now_audio = bytes.load(Ordering::Relaxed);
+            let now_video = recorder.byte_count();
+            let now_frames = recorder.frame_count();
+            println!(
+                "t={tick}s  audio {:>5.0} kbit/s peak {:<5} | egfx {:>3} fps {:>8.1} kbit/s",
+                (now_audio - last_audio) as f64 * 8.0 / 1000.0,
+                peak.swap(0, Ordering::Relaxed),
+                now_frames.saturating_sub(last_frames),
+                (now_video - last_video) as f64 * 8.0 / 1000.0
+            );
+            (last_audio, last_video, last_frames) = (now_audio, now_video, now_frames);
+            tick += 1;
+        }
+        false
+    })
+    .await?;
+    let audio_total = bytes.load(Ordering::Relaxed);
+    println!("total audio bytes: {audio_total}");
+    println!(
+        "total egfx frames: {}; egfx bytes: {}",
+        recorder.frame_count(),
+        recorder.byte_count()
+    );
+    Ok(())
+}
+
+/// Connects as an `AVC_DISABLED` client (like the Windows App on Android/iOS) and verifies the
+/// live server confirms `AVC_DISABLED`, sends ClearCodec tiles and never sends H.264.
+async fn mobile_demo(
+    addr: std::net::SocketAddr,
+    user: &str,
+    password: &str,
+    width: u16,
+    height: u16,
+    seconds: u64,
+) -> anyhow::Result<()> {
+    use ironrdp_egfx::pdu::{
+        CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV104Flags,
+        CapabilitiesV107Flags, CapabilitySet,
+    };
+    let recorder = client::EgfxRecorder {
+        advertise: Some(vec![
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+        ]),
+        ..Default::default()
+    };
+    let (result, mut session, _) =
+        client::connect(addr, user, password, width, height, Some(&recorder)).await?;
+    println!("connected with mobile (AVC_DISABLED) EGFX; observing {seconds} s");
+    client::pump_until(result, &mut session, Duration::from_secs(seconds), || false).await?;
+    let confirmed = recorder.confirmed.lock().unwrap().clone();
+    let avc_disabled = match &confirmed {
+        Some(CapabilitySet::V10 { flags }) => flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+        Some(CapabilitySet::V10_2 { flags }) => flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+        Some(CapabilitySet::V10_4 { flags }) => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
+        Some(CapabilitySet::V10_7 { flags }) => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+        _ => false,
+    };
+    let frames = recorder.frame_count();
+    let tiles = recorder.clear_tiles.lock().unwrap().len();
+    let avc_streams = recorder.bitstreams.lock().unwrap().len();
+    let reset = *recorder.reset_size.lock().unwrap();
+    println!("confirmed capabilities: {confirmed:?}");
+    println!("AVC_DISABLED confirmed: {avc_disabled}");
+    println!(
+        "frames: {frames}; ClearCodec tiles: {tiles}; AVC420 bitstreams: {avc_streams}; surface: {reset:?}"
+    );
+    if !avc_disabled {
+        anyhow::bail!("server did not confirm AVC_DISABLED");
+    }
+    if frames == 0 || tiles == 0 {
+        anyhow::bail!("no ClearCodec frames received");
+    }
+    if avc_streams != 0 {
+        anyhow::bail!("server sent H.264 to an AVC_DISABLED client");
+    }
+    println!("PASS: mobile client received ClearCodec raw frames");
+    Ok(())
 }
 
 #[derive(Debug)]
