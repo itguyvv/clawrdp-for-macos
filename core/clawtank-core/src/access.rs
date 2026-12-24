@@ -129,7 +129,7 @@ pub struct Lockout {
 impl Default for Lockout {
     fn default() -> Self {
         Self {
-            max_failures: 5,
+            max_failures: 20,
             window: Duration::from_secs(5 * 60),
             duration: Duration::from_secs(5 * 60),
             failures: HashMap::new(),
@@ -252,7 +252,8 @@ impl SessionTracker {
                 error: error.unwrap_or_else(|| "closed during handshake".to_owned()),
             });
             // Anything that fails before the session starts counts (a bad password is by far
-            // the most common); 5 in 5 minutes is generous for legitimate retries.
+            // the most common); 20 in 5 minutes leaves room for legitimate retries and a mistyped
+            // password while still stopping brute force.
             // One lock acquisition: never re-lock the mutex while a guard may still be alive.
             let locked_for = {
                 let mut lockout = self.lockout();
@@ -346,18 +347,18 @@ mod tests {
     }
 
     #[test]
-    fn lockout_after_five_failures_and_expiry() {
+    fn lockout_after_twenty_failures_and_expiry() {
         let mut lockout = Lockout::default();
         let ip: IpAddr = "192.168.1.9".parse().unwrap();
         let t0 = Instant::now();
-        for i in 0..4 {
+        for i in 0..19 {
             assert!(!lockout.record_failure(ip, t0 + Duration::from_secs(i)));
         }
-        assert!(!lockout.is_locked(ip, t0 + Duration::from_secs(5)));
-        assert!(lockout.record_failure(ip, t0 + Duration::from_secs(5)));
+        assert!(!lockout.is_locked(ip, t0 + Duration::from_secs(19)));
+        assert!(lockout.record_failure(ip, t0 + Duration::from_secs(19)));
         assert!(lockout.is_locked(ip, t0 + Duration::from_secs(60)));
         assert!(
-            !lockout.is_locked(ip, t0 + Duration::from_secs(5 * 60 + 6)),
+            !lockout.is_locked(ip, t0 + Duration::from_secs(19 + 5 * 60 + 1)),
             "expires"
         );
         let other: IpAddr = "192.168.1.10".parse().unwrap();
@@ -369,17 +370,18 @@ mod tests {
         let mut lockout = Lockout::default();
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         let t0 = Instant::now();
-        for i in 0..4 {
-            lockout.record_failure(ip, t0 + Duration::from_secs(i));
+        for i in 0..19 {
+            assert!(!lockout.record_failure(ip, t0 + Duration::from_secs(i)));
         }
         assert!(
             !lockout.record_failure(ip, t0 + Duration::from_secs(6 * 60)),
             "old ones expired"
         );
         lockout.record_success(ip);
-        for i in 0..4 {
+        for i in 0..19 {
             assert!(!lockout.record_failure(ip, t0 + Duration::from_secs(400 + i)));
         }
+        assert!(lockout.record_failure(ip, t0 + Duration::from_secs(419)));
     }
 
     #[test]
@@ -439,7 +441,7 @@ mod tests {
             Arc::new(move |e| log.lock().unwrap().push(e)),
         );
         let peer: SocketAddr = "192.168.1.50:4000".parse().unwrap();
-        for _ in 0..5 {
+        for _ in 0..20 {
             assert!(t.accept(peer));
             t.finished(peer, Some("CredSSP failure".into()));
         }

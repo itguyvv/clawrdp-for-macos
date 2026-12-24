@@ -120,7 +120,7 @@ Or add an RDP connection in Remmina with the same address and username.
 ## FAQ
 
 **Is it safe to run?**
-Connections are encrypted with TLS and require NLA, so the password is checked before any screen is shown. By default only local-network and Tailscale addresses can connect. 5 failed logins in 5 minutes block that address for 5 minutes. Every attempt is recorded in **menu → Connection Log…**. The password is stored in your Keychain, or in a 0600 file for ad-hoc builds.
+Connections are encrypted with TLS and require NLA, so the password is checked before any screen is shown. By default only local-network and Tailscale addresses can connect. 20 failed logins in 5 minutes block that address for 5 minutes. Every attempt is recorded in **menu → Connection Log…**. The password is stored in your Keychain, or in a 0600 file for ad-hoc builds.
 
 **Why does it need Screen Recording and Accessibility?**
 Screen Recording lets ClawTank capture the screen to send it. Accessibility lets it turn the client's keyboard and mouse into real input. Without Accessibility, you can watch but not control. ClawTank never records to disk.
@@ -155,7 +155,7 @@ No. ClawTank makes no network connections of its own. It only accepts incoming R
 | Problem | Try |
 |---|---|
 | Client can't find the Mac / times out | Check you're on the same network and using the address from **Copy Address**. If macOS asked "Accept incoming network connections?" for ClawTank, choose **Allow** (System Settings → Network → Firewall → Options). Check the menu says "Ready". |
-| "Your credentials did not work" | Use your **ClawTank** username and password, not your Mac account. Copy them from the menu or the Setup Guide. After 5 failures, wait 5 minutes. |
+| "Your credentials did not work" | Use your **ClawTank** username and password, not your Mac account. Copy them from the menu or the Setup Guide. After 20 failures, wait 5 minutes. |
 | Connection refused from another network | It's LAN-only by design. Use Tailscale ([guide](docs/remote-access.md)). |
 | Certificate warning every time | Accept it once with "Don't ask me again" after checking the fingerprint in the Setup Guide. |
 | You see only the wallpaper | The Mac is locked. Unlock it at the keyboard. |

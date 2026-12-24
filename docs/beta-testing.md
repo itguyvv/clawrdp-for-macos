@@ -91,7 +91,7 @@ With no monitor or dummy plug attached and Display set to **Automatic**, connect
 
 ## 8. Security spot checks
 - With **Settings → Security → Only allow connections from my local network** on (the default), a connection from outside your network should fail.
-- Five wrong passwords in a row should block your address for 5 minutes. The Connection Log should show it.
+- Twenty wrong passwords in a row should block your address for 5 minutes. The Connection Log should show it.
 - If you find a vulnerability, **don't open a public issue**. See [SECURITY.md](../SECURITY.md).
 
 ## 9. Agent API (optional, for AI-agent users)

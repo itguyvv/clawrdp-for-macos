@@ -44,8 +44,12 @@ setup() {
         -addext "basicConstraints=critical,CA:false" \
         -addext "keyUsage=critical,digitalSignature" \
         -addext "extendedKeyUsage=critical,codeSigning" 2>/dev/null
-    # `security` wants a PKCS#1 ("traditional") RSA key; OpenSSL 3 writes PKCS#8 by default.
-    openssl rsa -in "$tmp/key.pem" -out "$tmp/key-rsa.pem" -traditional 2>/dev/null
+    # `security` wants a PKCS#1 ("traditional") RSA key; OpenSSL 3 writes PKCS#8 by default,
+    # while LibreSSL's `rsa` already writes PKCS#1 and does not understand -traditional.
+    openssl rsa -in "$tmp/key.pem" -out "$tmp/key-rsa.pem" 2>/dev/null
+    if ! grep -q "BEGIN RSA PRIVATE KEY" "$tmp/key-rsa.pem"; then
+        openssl rsa -in "$tmp/key.pem" -out "$tmp/key-rsa.pem" -traditional 2>/dev/null
+    fi
     security import "$tmp/key-rsa.pem" -k "$keychain" -t priv -f openssl -T /usr/bin/codesign >/dev/null
     security import "$tmp/cert.pem" -k "$keychain" -t cert -f openssl >/dev/null
     # Let codesign use the key without a GUI prompt.

@@ -66,7 +66,7 @@ Live resize arrives through the Display Control channel (`resize` in the core) a
 
 | Layer | Where | What |
 |---|---|---|
-| Before any handshake | `access.rs` | Lockout (5 failures in 5 min), optional allowlist, LAN-only (private, link-local, CGNAT/Tailscale and ULA ranges) |
+| Before any handshake | `access.rs` | Lockout (20 failures in 5 min), optional allowlist, LAN-only (private, link-local, CGNAT/Tailscale and ULA ranges) |
 | Transport | `tls.rs`, `server.rs` | TLS always, with a stable self-signed RSA-2048 identity verified by its SHA-256 fingerprint |
 | Authentication | IronRDP CredSSP | NLA required, with a dedicated ClawTank password, not the macOS one (ADR-003) |
 | Secrets | `SecurityService.swift` | Keychain for signed builds; an owner-only 0600 file for ad-hoc builds (ADR-013) |

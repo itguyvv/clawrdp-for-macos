@@ -7,6 +7,8 @@
 // Mac (Phase 9). See docs/architecture.md.
 
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -26,6 +28,16 @@ final class AppModel: ObservableObject {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         server.start()
         agents.activate()
+        // Maintenance/ops flag used when a rebuilt app needs its macOS permissions granted
+        // again (e.g. after switching signing identity): trigger both system prompts now
+        // instead of waiting for a client to connect.
+        if ProcessInfo.processInfo.arguments.contains("--request-permissions") {
+            DispatchQueue.main.async {
+                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+                _ = CGRequestScreenCaptureAccess()
+            }
+        }
         if !settings.hasCompletedOnboarding {
             DispatchQueue.main.async { [windows] in windows.show(.setup) }
         }

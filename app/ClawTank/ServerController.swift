@@ -339,6 +339,10 @@ extension ServerController {
                 return
             }
             input.setSession(width: width, height: height, displayBounds: target.bounds)
+            // Audio can only capture reliably once the session display exists: creating or
+            // resizing the virtual display reconfigures the display topology and stops any
+            // audio stream started before that.
+            media?.displayPrepared(displayID: target.displayID)
             let flag = overlayFlag
             let video = VideoSession(server: server, width: width, height: height, target: target,
                                      frameRate: frameRate, bitRateFactor: bitRateFactor) { flag.get() }

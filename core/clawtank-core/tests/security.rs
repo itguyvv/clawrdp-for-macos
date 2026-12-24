@@ -65,10 +65,10 @@ fn count(events: &Events, pred: impl Fn(&CoreEvent) -> bool) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn five_bad_passwords_lock_out_the_ip() {
+async fn twenty_bad_passwords_lock_out_the_ip() {
     let (server, events) = start("right-password-123");
     let addr = server.local_addr();
-    for i in 0..5 {
+    for i in 0..20 {
         let attempt = tokio::time::timeout(
             Duration::from_secs(10),
             client::connect(addr, "tester", "wrong", 800, 600, None),
