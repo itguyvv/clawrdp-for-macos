@@ -69,13 +69,17 @@ final class InputInjector {
     private var lastClick: Click?
     private var scrollRemainder = (vertical: 0.0, horizontal: 0.0)
 
-    // Touch (MS-RDPEI) state. Contacts are tracked in display points; one finger acts as a
-    // click/drag (with press-and-hold → right click), two fingers pan by centroid motion or
-    // zoom by changing separation, and a quick two-finger tap is a right click.
+    // Touch (MS-RDPEI) state. Contacts are tracked in display points; one finger taps,
+    // swipes to scroll (content follows the finger), rests then drags with the left button,
+    // or press-and-holds for a right click. Two fingers pan by centroid motion or zoom by
+    // changing separation, and a quick two-finger tap is a right click.
     private struct TouchContact {
         var point: CGPoint
         let start: CGPoint
         let started: TimeInterval
+        /// When the finger first left its resting spot. A finger that starts moving
+        /// quickly is swiping (scroll); one that rested before moving is dragging.
+        var firstMotionTime: TimeInterval?
         var moved = false
         var longPressed = false
     }
@@ -92,13 +96,27 @@ final class InputInjector {
         var zoomAccumulator: CGFloat = 0
         var panned = false
     }
+    private enum ScrollAxis {
+        case vertical, horizontal
+    }
+    private enum SinglePhase {
+        case pending
+        case scrolling(ScrollAxis)
+        case dragging
+    }
     private enum TouchMode {
         case idle
-        case single(Int, held: Bool)
+        case single(Int, phase: SinglePhase)
         case twoFinger(TwoFingerGesture)
     }
     static let longPressDelay: TimeInterval = 0.5
+    /// A finger that rests at least this long before it starts moving starts a left-button
+    /// drag; moving sooner is a swipe that scrolls. Measured from touch-down to first
+    /// movement, not to crossing `touchSlop`, so a slow continuous swipe still scrolls.
+    static let dragHoldDelay: TimeInterval = 0.25
     static let touchSlop: CGFloat = 6
+    /// Movement below this is treated as finger jitter while resting.
+    private static let stillSlop: CGFloat = 1.5
     private static let touchDown: UInt32 = 0x0001
     private static let touchUpdate: UInt32 = 0x0002
     private static let touchUp: UInt32 = 0x0004
@@ -106,11 +124,14 @@ final class InputInjector {
     private var touches: [Int: TouchContact] = [:]
     private var touchMode: TouchMode = .idle
     private var panRemainder = (x: 0.0, y: 0.0)
+    private let clock: () -> TimeInterval
 
-    init(mapper: CoordinateMapper, swapControlCommand: Bool, poster: EventPoster = SystemEventPoster()) {
+    init(mapper: CoordinateMapper, swapControlCommand: Bool, poster: EventPoster = SystemEventPoster(),
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.mapper = mapper
         self.swapControlCommand = swapControlCommand
         self.poster = poster
+        self.clock = clock
         self.position = CGPoint(x: mapper.displayBounds.midX, y: mapper.displayBounds.midY)
     }
 
@@ -144,7 +165,8 @@ final class InputInjector {
     func releaseAll() {
         // End any in-flight touch sequence first: lift its left/right buttons through the
         // normal paths, then clear the contact table.
-        if case .single(let id, let held) = touchMode, held, let contact = touches[id] {
+        if case .single(let id, let phase) = touchMode, case .dragging = phase,
+           let contact = touches[id] {
             position = contact.point
             button(0, down: false)
         }
@@ -214,7 +236,7 @@ final class InputInjector {
         let down = flags & Self.touchDown != 0
         let up = flags & Self.touchUp != 0
         let canceled = flags & Self.touchCanceled != 0
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = clock()
         let clamped = mapper.clamp(point)
 
         if down {
@@ -226,14 +248,16 @@ final class InputInjector {
             switch touchMode {
             case .idle:
                 guard touches.count == 1 else { return }
-                // Do not press yet: a second finger may arrive for a pan/pinch, a tap is
-                // clicked on lift, and a drag begins once the finger leaves the slop area.
+                // Do not press or scroll yet: until the finger leaves the slop area it may
+                // still be a tap, a long press, a swipe (scroll), or a resting drag.
+                panRemainder = (0, 0)
                 move(to: clamped)
-                touchMode = .single(contactId, held: false)
-            case .single(let first, let held):
+                touchMode = .single(contactId, phase: .pending)
+            case .single(let first, let phase):
                 guard contactId != first, touches.count == 2,
                       let firstPoint = touches[first]?.point else { return }
-                if held { button(0, down: false) }
+                if case .dragging = phase { button(0, down: false) }
+                panRemainder = (0, 0)
                 let centroid = midpoint(firstPoint, clamped)
                 let separation = distance(firstPoint, clamped)
                 touchMode = .twoFinger(TwoFingerGesture(
@@ -252,18 +276,24 @@ final class InputInjector {
         guard touches[contactId] != nil else { return }
 
         if up {
+            let contact = touches[contactId]!
             switch touchMode {
-            case .single(let id, let held) where id == contactId:
-                let contact = touches[contactId]!
+            case .single(let id, let phase) where id == contactId:
                 touches.removeValue(forKey: contactId)
-                if held {
+                switch phase {
+                case .pending:
+                    if !contact.longPressed && !canceled {
+                        // A tap: press and lift at the touch point. Going through `button`
+                        // keeps double/triple-tap click counts working.
+                        position = clamped
+                        button(0, down: true)
+                        button(0, down: false)
+                    }
+                case .scrolling:
+                    // A swipe scrolls and never turns into a click or drag on lift.
+                    break
+                case .dragging:
                     if !canceled { position = clamped }
-                    button(0, down: false)
-                } else if !contact.longPressed && !canceled {
-                    // A tap: press and lift at the touch point. Going through `button`
-                    // keeps double/triple-tap click counts working.
-                    position = clamped
-                    button(0, down: true)
                     button(0, down: false)
                 }
                 touchMode = .idle
@@ -280,21 +310,55 @@ final class InputInjector {
         }
 
         // UPDATE
+        let previous = touches[contactId]!.point
         touches[contactId]?.point = clamped
         switch touchMode {
-        case .single(let id, let held) where id == contactId:
+        case .single(let id, let phase) where id == contactId:
             guard var contact = touches[id] else { return }
-            if distance(contact.start, clamped) > Self.touchSlop { contact.moved = true }
-            touches[id] = contact
-            if held {
-                move(to: clamped)
-            } else if contact.moved && !contact.longPressed {
-                // Crossed the slop threshold: now it is a drag. Position the pointer on the
-                // finger, press, and keep drag events flowing on later updates.
-                move(to: clamped)
-                button(0, down: true)
-                touchMode = .single(id, held: true)
-            } else if contact.longPressed {
+            switch phase {
+            case .pending:
+                if contact.longPressed {
+                    // After the press-and-hold right click the pointer follows the finger
+                    // without pressing another button; the menu stays open until lift.
+                    contact.moved = true
+                    touches[id] = contact
+                    move(to: clamped)
+                } else {
+                    let displacement = distance(contact.start, clamped)
+                    if contact.firstMotionTime == nil, displacement > Self.stillSlop {
+                        contact.firstMotionTime = now
+                    }
+                    if displacement > Self.touchSlop {
+                        contact.moved = true
+                        touches[id] = contact
+                        let motionStart = contact.firstMotionTime ?? now
+                        if motionStart - contact.started >= Self.dragHoldDelay {
+                            // The finger rested before moving: grab with the left button. This
+                            // keeps window moves, scrollbar drags and text selection possible.
+                            move(to: clamped)
+                            button(0, down: true)
+                            touchMode = .single(id, phase: .dragging)
+                        } else {
+                            // An ordinary swipe scrolls the content under the finger instead
+                            // of synthesizing a left-button drag, which on macOS selects text.
+                            let dx = clamped.x - contact.start.x
+                            let dy = clamped.y - contact.start.y
+                            let axis: ScrollAxis = abs(dy) >= abs(dx) ? .vertical : .horizontal
+                            touchMode = .single(id, phase: .scrolling(axis))
+                            accumulateScroll(dx: dx, dy: dy, at: clamped, axis: axis)
+                        }
+                    } else {
+                        touches[id] = contact
+                    }
+                }
+            case .scrolling(let axis):
+                contact.moved = true
+                touches[id] = contact
+                accumulateScroll(dx: clamped.x - previous.x, dy: clamped.y - previous.y,
+                                 at: clamped, axis: axis)
+            case .dragging:
+                contact.moved = true
+                touches[id] = contact
                 move(to: clamped)
             }
         case .twoFinger(var gesture):
@@ -333,15 +397,7 @@ final class InputInjector {
                 let dy = centroid.y - gesture.lastCentroid.y
                 if abs(dx) > 0.01 || abs(dy) > 0.01 {
                     gesture.panned = true
-                    panRemainder.x += dx
-                    panRemainder.y += dy
-                    let px = panRemainder.x.rounded(.towardZero)
-                    let py = panRemainder.y.rounded(.towardZero)
-                    panRemainder.x -= px
-                    panRemainder.y -= py
-                    if px != 0 || py != 0 {
-                        postTouchScroll(dx: px, dy: py, at: centroid)
-                    }
+                    accumulateScroll(dx: dx, dy: dy, at: centroid)
                 }
                 gesture.lastDistance = separation
             }
@@ -355,12 +411,13 @@ final class InputInjector {
 
     /// Fires the press-and-hold right click for a still finger. Call shortly after touch
     /// down; it is safe to call at any time (it does nothing unless a still finger is down).
-    func tick(_ now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard case .single(let id, let held) = touchMode, !held,
+    func tick(_ now: TimeInterval? = nil) {
+        let current = now ?? clock()
+        guard case .single(let id, let phase) = touchMode, case .pending = phase,
               let contact = touches[id], !contact.longPressed, !contact.moved,
-              now - contact.started >= Self.longPressDelay else { return }
+              current - contact.started >= Self.longPressDelay else { return }
         // Press-and-hold: open the context menu with a right click at the finger's position.
-        // Further movement only moves the pointer (no drag) until the finger lifts.
+        // Further movement only moves the pointer (no drag or scroll) until the finger lifts.
         touches[id]?.longPressed = true
         position = contact.point
         button(1, down: true)
@@ -397,7 +454,30 @@ final class InputInjector {
         hypot(b.x - a.x, b.y - a.y)
     }
 
-    /// Touch-style pan: content follows the fingers, so both wheel axes use the centroid delta
+    /// Adds finger movement to the scroll wheel. With an axis, single-finger swipes lock to
+    /// their dominant direction so tiny sideways drift does not scroll a vertical document
+    /// sideways; two-finger pans pass no axis and can move both ways.
+    private func accumulateScroll(dx: CGFloat, dy: CGFloat, at point: CGPoint,
+                                  axis: ScrollAxis? = nil) {
+        let moveX: CGFloat
+        let moveY: CGFloat
+        switch axis {
+        case .vertical: moveX = 0; moveY = dy
+        case .horizontal: moveX = dx; moveY = 0
+        case nil: moveX = dx; moveY = dy
+        }
+        panRemainder.x += moveX
+        panRemainder.y += moveY
+        let px = panRemainder.x.rounded(.towardZero)
+        let py = panRemainder.y.rounded(.towardZero)
+        panRemainder.x -= px
+        panRemainder.y -= py
+        if px != 0 || py != 0 {
+            postTouchScroll(dx: px, dy: py, at: point)
+        }
+    }
+
+    /// Touch-style pan: content follows the fingers, so both wheel axes use the finger delta
     /// directly (matching the sign convention in `wheel(vertical:horizontal:)`).
     private func postTouchScroll(dx: CGFloat, dy: CGFloat, at point: CGPoint) {
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,

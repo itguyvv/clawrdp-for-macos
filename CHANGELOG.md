@@ -5,13 +5,14 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 ## [Unreleased]
 
 ### Fixed
+- One-finger touch swipes now scroll (continuous pixel wheel events, content follows the finger, locked to the swipe's dominant axis) instead of synthesizing a left-button drag, which selected text in desktop apps such as OpenCode. A quick swipe never clicks or drags; a brief rest (~0.25 s) followed by movement still starts a left-button drag for scrollbars, window moves and text selection, and a 0.5 s press-and-hold still opens the context menu.
 - Routine connection noise no longer counts toward failed-login lockout. A client's error handling counts only genuine credential rejections (for example a wrong password); TLS resets, protocol mismatches and aborted handshakes are ignored, so a valid password is not locked out by unrelated probes or mobile-client retries.
 - Only one RDP session is active at a time: a new connection replaces the current one only after it authenticates successfully. The old session (including one stuck mid-stream) is closed and announced as replaced before the new one is announced as connected. Concurrent handshakes are handled per connection; unauthenticated or failed candidates never disturb the active session.
 - Virtual-display sessions had no sound: creating or resizing the virtual display reconfigures the display topology and made ScreenCaptureKit stop the audio-only stream, which was never restarted. Audio capture now starts for the prepared session display, restarts when that display is prepared again, and retries on its own if the stream stops or fails.
 - Windows App / Microsoft Remote Desktop on **Android and iOS/iPadOS** disconnected with "protocol error" right after login ([HMAKT99/ClawTank#10](https://github.com/HMAKT99/ClawTank/issues/10)). These clients advertise the graphics pipeline with `AVC_DISABLED` (no H.264 decoder); IronRDP's negotiation dropped the flag, so ClawTank confirmed AVC and sent H.264. The flag is now kept, and such clients get a lossless raw-frame path instead: BGRA capture, changed 64×64 tiles only, sent as ClearCodec (ADR-025). Desktop clients still get H.264, unchanged.
 
 ### Added
-- Touch input on tablets: the server implements the MS-RDPEI dynamic virtual channel (`Microsoft::Windows::RDS::Input`, protocol V200) and forwards contacts to the host. One finger taps, drags and opens a context menu on press-and-hold; two fingers scroll continuously, zoom with a pinch, and open a context menu on a two-finger tap.
+- Touch input on tablets: the server implements the MS-RDPEI dynamic virtual channel (`Microsoft::Windows::RDS::Input`, protocol V200) and forwards contacts to the host. One finger taps, swipes to scroll, rests briefly then drags, and opens a context menu on press-and-hold; two fingers scroll continuously, zoom with a pinch, and open a context menu on a two-finger tap.
 
 ### Changed
 - Failed-login lockout now allows 20 failures per IP within 5 minutes (previously 5) before blocking that IP for 5 minutes, leaving room for mistyped passwords and client handshake retries.

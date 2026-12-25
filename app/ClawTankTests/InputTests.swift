@@ -66,6 +66,21 @@ final class InputInjectorTests: XCTestCase {
         return (InputInjector(mapper: mapper, swapControlCommand: swap, poster: poster), poster)
     }
 
+    private final class TestClock {
+        var now: TimeInterval = 100
+        func advance(_ seconds: TimeInterval) { now += seconds }
+    }
+
+    private func makeClockedInjector(swap: Bool = false) -> (InputInjector, RecordingPoster, TestClock) {
+        let clock = TestClock()
+        let poster = RecordingPoster()
+        let mapper = CoordinateMapper(sessionWidth: 1000, sessionHeight: 500,
+                                      displayBounds: CGRect(x: 0, y: 0, width: 1000, height: 500))
+        let injector = InputInjector(mapper: mapper, swapControlCommand: swap, poster: poster,
+                                     clock: { clock.now })
+        return (injector, poster, clock)
+    }
+
     func testShiftAppliesToFollowingKeysAndRepeatIsFlagged() {
         let (injector, poster) = makeInjector()
         injector.handle(.key(scancode: 0x2A, extended: false, down: true))   // shift
@@ -189,16 +204,95 @@ final class InputInjectorTests: XCTestCase {
         XCTAssertTrue(poster.events.isEmpty == false)
     }
 
-    func testSingleFingerDragHoldsLeftButton() {
-        let (injector, poster) = makeInjector()
+    func testSingleFingerSwipeScrollsInsteadOfSelectingText() {
+        let (injector, poster, clock) = makeClockedInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 300))
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 100, y: 260))
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 100, y: 200))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 100, y: 200))
+
+        let scrolls = poster.events.filter { $0.type == .scrollWheel }
+        let vertical = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        }
+        let horizontal = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        }
+        XCTAssertEqual(scrolls.map(\.location), [CGPoint(x: 100, y: 260), CGPoint(x: 100, y: 200)])
+        XCTAssertEqual(vertical, -100, "content follows the finger upward")
+        XCTAssertEqual(horizontal, 0)
+        XCTAssertTrue(scrolls.allSatisfy { $0.getIntegerValueField(.scrollWheelEventIsContinuous) == 1 })
+        XCTAssertFalse(poster.events.contains {
+            $0.type == .leftMouseDown || $0.type == .leftMouseUp || $0.type == .leftMouseDragged
+        }, "a swipe must not synthesize a left-button drag (which selects text)")
+        XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown })
+    }
+
+    func testSingleFingerSwipeLocksToItsDominantAxis() {
+        let (injector, poster, clock) = makeClockedInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 300, y: 100))
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 240, y: 104))
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 160, y: 108))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 160, y: 108))
+
+        let scrolls = poster.events.filter { $0.type == .scrollWheel }
+        let horizontal = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        }
+        let vertical = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        }
+        XCTAssertEqual(horizontal, -140)
+        XCTAssertEqual(vertical, 0, "small sideways/vertical drift must not scroll the other axis")
+        XCTAssertFalse(poster.events.contains { $0.type == .leftMouseDown || $0.type == .leftMouseDragged })
+    }
+
+    func testSlowContinuousSwipeStillScrollsEvenAfterHoldDelay() {
+        let (injector, poster, clock) = makeClockedInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 300))
+        // A slow swipe starts moving right away but takes longer than dragHoldDelay to
+        // travel touchSlop; it is still a swipe, not a press-and-hold drag.
+        clock.advance(0.05)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 100, y: 297))
+        // 1 pt every 80 ms: it starts moving at 0.05 s, but does not cross touchSlop
+        // until 0.37 s, well past dragHoldDelay. It must still count as a swipe.
+        for y in stride(from: 296.0, through: 280.0, by: -1.0) {
+            clock.advance(0.08)
+            injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 100, y: Int(y)))
+        }
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 100, y: 280))
+        let scrolls = poster.events.filter { $0.type == .scrollWheel }
+        XCTAssertGreaterThan(scrolls.count, 0)
+        let vertical = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        }
+        XCTAssertEqual(vertical, -20)
+        XCTAssertFalse(poster.events.contains {
+            $0.type == .leftMouseDown || $0.type == .leftMouseUp || $0.type == .leftMouseDragged
+        }, "slow swipe must scroll, not drag/select")
+    }
+
+    func testRestThenDragHoldsLeftButton() {
+        let (injector, poster, clock) = makeClockedInjector()
         injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 50))
+        clock.advance(0.30)
         injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 115, y: 50))
+        clock.advance(0.02)
         injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 140, y: 70))
+        clock.advance(0.40)
+        injector.tick()   // would fire a right click if the phase were still pending
         injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 140, y: 70))
         let dragged = poster.events.filter { $0.type == .leftMouseDragged }
         XCTAssertEqual(dragged.map(\.location), [CGPoint(x: 140, y: 70)])
+        XCTAssertTrue(poster.events.contains { $0.type == .leftMouseDown })
         XCTAssertEqual(poster.events.last?.type, .leftMouseUp)
         XCTAssertEqual(poster.events.last?.location, CGPoint(x: 140, y: 70))
+        XCTAssertFalse(poster.events.contains { $0.type == .scrollWheel })
         XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown })
     }
 
@@ -231,7 +325,7 @@ final class InputInjectorTests: XCTestCase {
     }
 
     func testTwoFingerTapRightClicksAtCentroid() {
-        let (injector, poster) = makeInjector()
+        let (injector, poster, _) = makeClockedInjector()
         injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
         injector.handle(.touch(contactId: 2, flags: Self.touchDown, x: 200, y: 100))
         injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 100, y: 100))
@@ -243,26 +337,32 @@ final class InputInjectorTests: XCTestCase {
     }
 
     func testPressAndHoldRightClicksWithoutDragging() {
-        let (injector, poster) = makeInjector()
+        let (injector, poster, clock) = makeClockedInjector()
         injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 300, y: 200))
-        injector.tick(ProcessInfo.processInfo.systemUptime + 1.0)
+        clock.advance(0.6)
+        injector.tick()
         XCTAssertEqual(Array(poster.events.map(\.type).suffix(2)),
                        [.rightMouseDown, .rightMouseUp])
         XCTAssertEqual(poster.events.last?.location, CGPoint(x: 300, y: 200))
         XCTAssertFalse(poster.events.contains { $0.type == .leftMouseDown || $0.type == .leftMouseUp })
         let count = poster.events.count
-        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 300, y: 200))
-        XCTAssertEqual(poster.events.count, count, "lifting after a long press changes nothing")
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 320, y: 220))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 320, y: 220))
+        XCTAssertEqual(Array(poster.events.dropFirst(count).map(\.type)), [.mouseMoved],
+                       "after a long press the pointer follows the finger without dragging or scrolling")
+        XCTAssertFalse(poster.events.contains { $0.type == .scrollWheel })
     }
 
-    func testMovingBeforeHoldTimeoutSuppressesRightClick() {
-        let (injector, poster) = makeInjector()
+    func testMovingBeforeHoldTimeoutScrollsAndSuppressesRightClick() {
+        let (injector, poster, clock) = makeClockedInjector()
         injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 300, y: 200))
-        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 320, y: 200))
-        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 340, y: 220))
-        injector.tick(ProcessInfo.processInfo.systemUptime + 1.0)
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 300, y: 160))
+        clock.advance(1.0)
+        injector.tick()
         XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown })
-        XCTAssertTrue(poster.events.contains { $0.type == .leftMouseDragged })
+        XCTAssertTrue(poster.events.contains { $0.type == .scrollWheel })
+        XCTAssertFalse(poster.events.contains { $0.type == .leftMouseDragged })
     }
 
     func testPinchSendsZoomShortcuts() {
@@ -289,13 +389,26 @@ final class InputInjectorTests: XCTestCase {
     }
 
     func testReleaseAllLiftsTouchDrag() {
-        let (injector, poster) = makeInjector()
+        let (injector, poster, clock) = makeClockedInjector()
         injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
+        clock.advance(0.30)
         injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 120, y: 120))
         injector.releaseAll()
         XCTAssertEqual(poster.events.last?.type, .leftMouseUp)
         XCTAssertEqual(poster.events.last?.location, CGPoint(x: 120, y: 120))
         XCTAssertFalse(injector.mapper.displayBounds.isEmpty)
+    }
+
+    func testReleaseAllDuringSwipeDoesNotEmitClickOrDrag() {
+        let (injector, poster, clock) = makeClockedInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
+        clock.advance(0.02)
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 100, y: 60))
+        injector.releaseAll()
+        XCTAssertTrue(poster.events.contains { $0.type == .scrollWheel })
+        XCTAssertFalse(poster.events.contains {
+            $0.type == .leftMouseDown || $0.type == .leftMouseUp || $0.type == .leftMouseDragged
+        })
     }
 
 }
