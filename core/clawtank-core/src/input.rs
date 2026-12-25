@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler, TouchEvent};
 use tracing::trace;
 
 /// Mouse buttons, numbered as in the FFI.
@@ -51,6 +51,14 @@ pub enum InputEvent {
     Wheel {
         vertical: i32,
         horizontal: i32,
+    },
+    /// One MS-RDPEI touch contact in desktop (session) pixels. `flags` is the RDPEI
+    /// `contactFlags` bitmask (1 down, 2 update, 4 up, 8 in-range, 0x10 in-contact, 0x20 canceled).
+    Touch {
+        contact_id: u8,
+        flags: u32,
+        x: i32,
+        y: i32,
     },
 }
 
@@ -136,6 +144,15 @@ impl RdpServerInputHandler for InputForwarder {
             self.emit(e);
         }
     }
+
+    fn touch(&mut self, event: TouchEvent) {
+        self.emit(InputEvent::Touch {
+            contact_id: event.contact_id,
+            flags: event.flags,
+            x: event.x,
+            y: event.y,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -161,6 +178,28 @@ mod tests {
         assert_eq!(
             translate_mouse(MouseEvent::Move { x: 10, y: 20 }),
             Some(InputEvent::Move { x: 10, y: 20 })
+        );
+    }
+
+    #[test]
+    fn touch_events_translate() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&shared);
+        let mut forwarder = InputForwarder::new(std::sync::Arc::new(move |e| log.lock().unwrap().push(e)));
+        forwarder.touch(TouchEvent {
+            contact_id: 2,
+            x: -3,
+            y: 40,
+            flags: 0x19,
+        });
+        assert_eq!(
+            *shared.lock().unwrap(),
+            vec![InputEvent::Touch {
+                contact_id: 2,
+                flags: 0x19,
+                x: -3,
+                y: 40
+            }]
         );
     }
 

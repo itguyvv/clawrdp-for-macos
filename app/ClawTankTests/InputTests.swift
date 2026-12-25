@@ -171,6 +171,133 @@ final class InputInjectorTests: XCTestCase {
             maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
         XCTAssertEqual(Array(chars.prefix(length)), [0xD83D, 0xDE00])
     }
+
+    // MARK: Touch (MS-RDPEI)
+
+    private static let touchDown: UInt32 = 0x19   // down | in-range | in-contact
+    private static let touchMove: UInt32 = 0x1A   // update | in-range | in-contact
+    private static let touchUp: UInt32 = 0x1C     // up | in-range | in-contact
+
+    func testSingleFingerTapClicksAtTouchPoint() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 50))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 100, y: 50))
+        XCTAssertEqual(poster.events.map(\.type),
+                       [.mouseMoved, .leftMouseDown, .leftMouseUp])
+        XCTAssertEqual(poster.events.first?.location, CGPoint(x: 100, y: 50))
+        XCTAssertEqual(poster.events.last?.location, CGPoint(x: 100, y: 50))
+        XCTAssertTrue(poster.events.isEmpty == false)
+    }
+
+    func testSingleFingerDragHoldsLeftButton() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 50))
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 115, y: 50))
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 140, y: 70))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 140, y: 70))
+        let dragged = poster.events.filter { $0.type == .leftMouseDragged }
+        XCTAssertEqual(dragged.map(\.location), [CGPoint(x: 140, y: 70)])
+        XCTAssertEqual(poster.events.last?.type, .leftMouseUp)
+        XCTAssertEqual(poster.events.last?.location, CGPoint(x: 140, y: 70))
+        XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown })
+    }
+
+    func testTwoFingerPanScrollsAndDoesNotClick() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
+        injector.handle(.touch(contactId: 2, flags: Self.touchDown, x: 200, y: 100))
+        XCTAssertFalse(poster.events.contains { $0.type == .leftMouseDown || $0.type == .leftMouseUp },
+                       "a second finger cancels the pending tap without clicking")
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 120, y: 130))
+        injector.handle(.touch(contactId: 2, flags: Self.touchMove, x: 220, y: 130))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 120, y: 130))
+        injector.handle(.touch(contactId: 2, flags: Self.touchUp, x: 220, y: 130))
+
+        let scrolls = poster.events.filter { $0.type == .scrollWheel }
+        let vertical = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        }
+        let horizontal = scrolls.reduce(Int64(0)) {
+            $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+        }
+        XCTAssertEqual(scrolls.map { $0.getIntegerValueField(.scrollWheelEventIsContinuous) },
+                       Array(repeating: 1, count: scrolls.count))
+        XCTAssertEqual(horizontal, 20, "content follows fingers horizontally")
+        XCTAssertEqual(vertical, 30, "content follows fingers vertically")
+        XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown || $0.type == .rightMouseUp },
+                       "a pan is not a two-finger tap")
+        XCTAssertFalse(poster.events.contains { $0.type == .leftMouseDragged },
+                       "two-finger pan must not drag a selection")
+    }
+
+    func testTwoFingerTapRightClicksAtCentroid() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
+        injector.handle(.touch(contactId: 2, flags: Self.touchDown, x: 200, y: 100))
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 100, y: 100))
+        injector.handle(.touch(contactId: 2, flags: Self.touchUp, x: 200, y: 100))
+        let rights = poster.events.filter { $0.type == .rightMouseDown || $0.type == .rightMouseUp }
+        XCTAssertEqual(rights.map(\.type), [.rightMouseDown, .rightMouseUp])
+        XCTAssertEqual(rights.first?.location, CGPoint(x: 150, y: 100))
+        XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDragged })
+    }
+
+    func testPressAndHoldRightClicksWithoutDragging() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 300, y: 200))
+        injector.tick(ProcessInfo.processInfo.systemUptime + 1.0)
+        XCTAssertEqual(Array(poster.events.map(\.type).suffix(2)),
+                       [.rightMouseDown, .rightMouseUp])
+        XCTAssertEqual(poster.events.last?.location, CGPoint(x: 300, y: 200))
+        XCTAssertFalse(poster.events.contains { $0.type == .leftMouseDown || $0.type == .leftMouseUp })
+        let count = poster.events.count
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 300, y: 200))
+        XCTAssertEqual(poster.events.count, count, "lifting after a long press changes nothing")
+    }
+
+    func testMovingBeforeHoldTimeoutSuppressesRightClick() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 300, y: 200))
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 320, y: 200))
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 340, y: 220))
+        injector.tick(ProcessInfo.processInfo.systemUptime + 1.0)
+        XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown })
+        XCTAssertTrue(poster.events.contains { $0.type == .leftMouseDragged })
+    }
+
+    func testPinchSendsZoomShortcuts() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
+        injector.handle(.touch(contactId: 2, flags: Self.touchDown, x: 200, y: 100))
+        // Separate the fingers: zoom in (⌘=).
+        injector.handle(.touch(contactId: 2, flags: Self.touchMove, x: 260, y: 100))
+        let zoomsIn = poster.events.filter {
+            $0.type == .keyDown && $0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_ANSI_Equal)
+        }
+        XCTAssertGreaterThanOrEqual(zoomsIn.count, 2)
+        XCTAssertTrue(zoomsIn.allSatisfy { $0.flags.contains(.maskCommand) })
+        XCTAssertFalse(poster.events.contains { $0.type == .scrollWheel }, "pinch is zoom, not pan")
+        // Bring them back together: zoom out (⌘-).
+        injector.handle(.touch(contactId: 2, flags: Self.touchMove, x: 150, y: 100))
+        let zoomsOut = poster.events.filter {
+            $0.type == .keyDown && $0.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_ANSI_Minus)
+        }
+        XCTAssertGreaterThanOrEqual(zoomsOut.count, 2)
+        injector.handle(.touch(contactId: 1, flags: Self.touchUp, x: 100, y: 100))
+        injector.handle(.touch(contactId: 2, flags: Self.touchUp, x: 150, y: 100))
+        XCTAssertFalse(poster.events.contains { $0.type == .rightMouseDown })
+    }
+
+    func testReleaseAllLiftsTouchDrag() {
+        let (injector, poster) = makeInjector()
+        injector.handle(.touch(contactId: 1, flags: Self.touchDown, x: 100, y: 100))
+        injector.handle(.touch(contactId: 1, flags: Self.touchMove, x: 120, y: 120))
+        injector.releaseAll()
+        XCTAssertEqual(poster.events.last?.type, .leftMouseUp)
+        XCTAssertEqual(poster.events.last?.location, CGPoint(x: 120, y: 120))
+        XCTAssertFalse(injector.mapper.displayBounds.isEmpty)
+    }
+
 }
 
 final class CursorPublisherTests: XCTestCase {

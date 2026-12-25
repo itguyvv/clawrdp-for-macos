@@ -30,7 +30,7 @@ fn pcm(rate: u32, channels: u16) -> AudioFormat {
 }
 
 /// Shared between the sound factory/handler (IronRDP side) and the FFI (host side).
-pub struct AudioHub {
+pub struct AudioSession {
     sink: EventSink,
     inner: Mutex<Inner>,
 }
@@ -42,7 +42,7 @@ struct Inner {
     started: Instant,
 }
 
-impl AudioHub {
+impl AudioSession {
     pub fn new(sink: EventSink) -> Self {
         Self {
             sink,
@@ -99,11 +99,11 @@ impl AudioHub {
 }
 
 pub struct SoundFactory {
-    hub: Arc<AudioHub>,
+    hub: Arc<AudioSession>,
 }
 
 impl SoundFactory {
-    pub fn new(hub: Arc<AudioHub>) -> Self {
+    pub fn new(hub: Arc<AudioSession>) -> Self {
         Self { hub }
     }
 }
@@ -124,7 +124,7 @@ impl SoundServerFactory for SoundFactory {
 }
 
 struct SoundHandler {
-    hub: Arc<AudioHub>,
+    hub: Arc<AudioSession>,
     formats: Vec<AudioFormat>,
 }
 
@@ -156,5 +156,63 @@ impl RdpsndServerHandler for SoundHandler {
 
     fn stop(&mut self) {
         self.hub.stop();
+    }
+}
+
+/// Stable host-facing handle to the *current* audio session.
+///
+/// Each RDP connection owns an [`AudioSession`]; this handle is switched to it once the
+/// connection authenticates, so audio submitted by the host always reaches the live session
+/// and never leaks into a pending handshake.
+pub struct AudioHub {
+    sink: EventSink,
+    current: Mutex<Option<Arc<AudioSession>>>,
+}
+
+impl AudioHub {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            current: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<AudioSession>>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Audio state for a new connection.
+    pub fn session(&self) -> Arc<AudioSession> {
+        Arc::new(AudioSession::new(self.sink.clone()))
+    }
+
+    pub fn set_current(&self, session: Arc<AudioSession>) {
+        *self.lock() = Some(session);
+    }
+
+    pub fn clear_if(&self, session: &Arc<AudioSession>) {
+        let mut current = self.lock();
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, session)) {
+            *current = None;
+        }
+    }
+
+    pub fn submit_pcm(&self, pcm: &[u8]) -> bool {
+        let session = self.lock().clone();
+        session.is_some_and(|s| s.submit_pcm(pcm))
+    }
+
+    /// The negotiated (rate, channels) of the active session, if audio is on.
+    pub fn format(&self) -> Option<(u32, u16)> {
+        let session = self.lock().clone();
+        session.and_then(|s| s.format())
+    }
+
+    /// Stops the active session's audio (host-initiated teardown paths).
+    pub fn stop(&self) {
+        let session = self.lock().clone();
+        if let Some(session) = session {
+            session.stop();
+        }
     }
 }

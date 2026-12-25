@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
@@ -171,17 +170,53 @@ impl Lockout {
     }
 }
 
-/// Enforces the access policy and tracks the current session for lifecycle events.
+/// Identifier for one concurrent connection attempt.
+pub type ConnectionId = u64;
+
+/// Why a connection ended before the session started. Only a genuine credential
+/// rejection counts toward the brute-force lockout; transport resets, protocol
+/// mismatches and handshakes abandoned by the client do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The username or password was rejected.
+    Authentication,
+    /// TLS reset, protocol mismatch, interrupted handshake, timeout, ...
+    Other,
+}
+
+/// How a connection ended, as reported to [`SessionTracker::finished`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishOutcome {
+    /// The connection authenticated and its session ended (`error` is `None` on a clean exit).
+    Session { error: Option<String> },
+    /// The connection ended before it could authenticate.
+    BeforeSession { error: String, kind: FailureKind },
+}
+
+#[derive(Debug)]
+struct TrackedConnection {
+    peer: SocketAddr,
+    /// Authenticated and announced with `ClientConnected`; only then is it the active session.
+    authenticated: bool,
+}
+
+#[derive(Debug, Default)]
+struct TrackerState {
+    next_id: ConnectionId,
+    active: Option<ConnectionId>,
+    connections: HashMap<ConnectionId, TrackedConnection>,
+}
+
+/// Enforces the access policy and tracks concurrent connection attempts/sessions.
 ///
 /// Shared between the accept loop (which calls [`accept`](Self::accept) and
-/// [`finished`](Self::finished)) and the display source (which calls
-/// [`session_started`](Self::session_started) once the client has authenticated: IronRDP only
-/// asks the display for updates after TLS + NLA and capability exchange succeed).
+/// [`finished`](Self::finished)) and each connection task (which calls
+/// [`take_for_replacement`](Self::take_for_replacement), [`replaced`](Self::replaced)
+/// and [`connected`](Self::connected) when a new client authenticates).
 pub struct SessionTracker {
     policy: AccessPolicy,
     sink: EventSink,
-    current: Mutex<Option<SocketAddr>>,
-    started: AtomicBool,
+    state: Mutex<TrackerState>,
     lockout: Mutex<Lockout>,
 }
 
@@ -194,18 +229,22 @@ impl SessionTracker {
         Self {
             policy,
             sink,
-            current: Mutex::new(None),
-            started: AtomicBool::new(false),
+            state: Mutex::new(TrackerState::default()),
             lockout: Mutex::new(lockout),
         }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, TrackerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lockout(&self) -> std::sync::MutexGuard<'_, Lockout> {
         self.lockout.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Applies the access policy to a new TCP peer. `false` means drop the stream.
-    pub fn accept(&self, peer: SocketAddr) -> bool {
+    /// Applies the access policy to a new TCP peer and registers the attempt.
+    /// `None` means refuse the connection before any handshake.
+    pub fn accept(&self, peer: SocketAddr) -> Option<ConnectionId> {
         let locked = self.lockout().is_locked(peer.ip(), Instant::now());
         let reason = if locked {
             Some(RejectReason::LockedOut)
@@ -215,62 +254,122 @@ impl SessionTracker {
         if let Some(reason) = reason {
             warn!(%peer, ?reason, "Refused connection");
             (self.sink)(CoreEvent::Rejected { peer, reason });
-            return false;
+            return None;
         }
-        info!(%peer, "Accepted TCP connection");
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer);
-        self.started.store(false, Ordering::Release);
-        true
+        let id = {
+            let mut state = self.state();
+            state.next_id += 1;
+            let id = state.next_id;
+            state.connections.insert(
+                id,
+                TrackedConnection {
+                    peer,
+                    authenticated: false,
+                },
+            );
+            id
+        };
+        info!(%peer, connection = id, "Accepted TCP connection");
+        Some(id)
     }
 
-    /// Whether a client is authenticated and in session right now.
+    /// Whether an authenticated client is in session right now.
     pub fn in_session(&self) -> bool {
-        self.started.load(Ordering::Acquire)
+        self.state().active.is_some()
     }
 
-    /// Called by the display source when the session's update stream begins.
-    pub fn session_started(&self) {
-        let peer = *self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(peer) = peer
-            && !self.started.swap(true, Ordering::AcqRel)
-        {
-            info!(%peer, "Client authenticated and connected");
+    /// The new connection `id` passed authentication: make it the only active session.
+    /// Returns the previously active connection (if any) so the caller can tear down its
+    /// hubs and connection task *before* [`replaced`](Self::replaced)/[`connected`](Self::connected).
+    ///
+    /// Returns `None` if `id` is unknown or already authenticated (idempotent).
+    pub fn take_for_replacement(&self, id: ConnectionId) -> Option<(ConnectionId, SocketAddr)> {
+        let mut state = self.state();
+        let Some(conn) = state.connections.get_mut(&id) else {
+            return None;
+        };
+        if conn.authenticated {
+            return None;
+        }
+        conn.authenticated = true;
+        let previous = state.active.replace(id);
+        previous.and_then(|old| {
+            if old == id {
+                return None;
+            }
+            // The old session is being replaced: it will not emit its own disconnect later.
+            let old_peer = state.connections.remove(&old).map(|c| c.peer)?;
+            Some((old, old_peer))
+        })
+    }
+
+    /// Announces that the previous active session ended because `id` took over.
+    /// Emits `ClientDisconnected` for it.
+    pub fn replaced(&self, _id: ConnectionId, old_peer: SocketAddr) {
+        info!(%old_peer, "Client disconnected (replaced by a newer connection)");
+        (self.sink)(CoreEvent::ClientDisconnected {
+            peer: old_peer,
+            error: Some("replaced by a newer connection".to_owned()),
+        });
+    }
+
+    /// Announces the newly authenticated active session: resets the IP's failure count and
+    /// emits `ClientConnected`.
+    pub fn connected(&self, id: ConnectionId) {
+        let peer = self.state().connections.get(&id).map(|c| c.peer);
+        if let Some(peer) = peer {
+            info!(%peer, connection = id, "Client authenticated and connected");
             self.lockout().record_success(peer.ip());
             (self.sink)(CoreEvent::ClientConnected(peer));
         }
     }
 
-    /// Called when a connection ends, with its error if any.
-    pub fn finished(&self, peer: SocketAddr, error: Option<String>) {
-        if self.started.swap(false, Ordering::AcqRel) {
-            info!(%peer, ?error, "Client disconnected");
-            (self.sink)(CoreEvent::ClientDisconnected { peer, error });
-        } else {
-            warn!(%peer, ?error, "Connection failed before the session started");
-            (self.sink)(CoreEvent::ConnectionFailed {
-                peer,
-                error: error.unwrap_or_else(|| "closed during handshake".to_owned()),
-            });
-            // Anything that fails before the session starts counts (a bad password is by far
-            // the most common); 20 in 5 minutes leaves room for legitimate retries and a mistyped
-            // password while still stopping brute force.
-            // One lock acquisition: never re-lock the mutex while a guard may still be alive.
-            let locked_for = {
-                let mut lockout = self.lockout();
-                lockout
-                    .record_failure(peer.ip(), Instant::now())
-                    .then_some(lockout.duration)
-            };
-            if let Some(duration) = locked_for {
-                let minutes = duration.as_secs() / 60;
-                warn!(ip = %peer.ip(), minutes, "Locking out IP after repeated failures");
-                (self.sink)(CoreEvent::LockedOut {
-                    ip: peer.ip(),
-                    minutes: u32::try_from(minutes).unwrap_or(u32::MAX),
+    /// Called when a connection ends (naturally, on error, or aborted after replacement).
+    pub fn finished(&self, id: ConnectionId, outcome: FinishOutcome) {
+        let tracked = {
+            let mut state = self.state();
+            let tracked = state.connections.remove(&id);
+            if state.active == Some(id) {
+                state.active = None;
+            }
+            tracked
+        };
+        let Some(tracked) = tracked else {
+            // Already replaced (and announced then); nothing more to report.
+            return;
+        };
+        let peer = tracked.peer;
+        match outcome {
+            FinishOutcome::Session { error } => {
+                info!(%peer, ?error, "Client disconnected");
+                (self.sink)(CoreEvent::ClientDisconnected { peer, error });
+            }
+            FinishOutcome::BeforeSession { error, kind } => {
+                warn!(%peer, ?error, ?kind, "Connection failed before the session started");
+                (self.sink)(CoreEvent::ConnectionFailed {
+                    peer,
+                    error: error.clone(),
                 });
+                if kind == FailureKind::Authentication {
+                    // Only genuine credential rejections count toward the lockout: 20 within
+                    // 5 minutes leaves room for mistyped passwords while stopping brute force.
+                    let locked_for = {
+                        let mut lockout = self.lockout();
+                        lockout
+                            .record_failure(peer.ip(), Instant::now())
+                            .then_some(lockout.duration)
+                    };
+                    if let Some(duration) = locked_for {
+                        let minutes = duration.as_secs() / 60;
+                        warn!(ip = %peer.ip(), minutes, "Locking out IP after repeated failures");
+                        (self.sink)(CoreEvent::LockedOut {
+                            ip: peer.ip(),
+                            minutes: u32::try_from(minutes).unwrap_or(u32::MAX),
+                        });
+                    }
+                }
             }
         }
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -397,15 +496,27 @@ mod tests {
         let other_lan: SocketAddr = "10.0.0.9:5000".parse().unwrap();
         let wan: SocketAddr = "8.8.8.8:5000".parse().unwrap();
 
-        assert!(!t.accept(other_lan), "not in allowlist");
-        assert!(!t.accept(wan), "allowlisted but LAN-only");
-        assert!(t.accept(lan));
-        t.finished(lan, Some("bad password".into()));
-        assert!(t.accept(lan));
-        t.session_started();
-        t.session_started(); // idempotent
+        assert!(t.accept(other_lan).is_none(), "not in allowlist");
+        assert!(t.accept(wan).is_none(), "allowlisted but LAN-only");
+        let first = t.accept(lan).expect("accepted");
+        t.finished(
+            first,
+            FinishOutcome::BeforeSession {
+                error: "bad password".into(),
+                kind: FailureKind::Authentication,
+            },
+        );
+        let second = t.accept(lan).expect("accepted");
+        assert!(t.take_for_replacement(second).is_none(), "no previous session");
+        t.connected(second);
+        assert!(t.take_for_replacement(second).is_none(), "idempotent");
         assert!(t.in_session());
-        t.finished(lan, None);
+        t.finished(
+            second,
+            FinishOutcome::Session {
+                error: None,
+            },
+        );
         assert!(!t.in_session());
 
         assert_eq!(
@@ -442,10 +553,16 @@ mod tests {
         );
         let peer: SocketAddr = "192.168.1.50:4000".parse().unwrap();
         for _ in 0..20 {
-            assert!(t.accept(peer));
-            t.finished(peer, Some("CredSSP failure".into()));
+            let id = t.accept(peer).expect("accepted");
+            t.finished(
+                id,
+                FinishOutcome::BeforeSession {
+                    error: "CredSSP failure".into(),
+                    kind: FailureKind::Authentication,
+                },
+            );
         }
-        assert!(!t.accept(peer));
+        assert!(t.accept(peer).is_none());
         let events = events.lock().unwrap();
         assert!(events.contains(&CoreEvent::LockedOut {
             ip: peer.ip(),
@@ -459,4 +576,98 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn non_authentication_failures_do_not_lock_out() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&events);
+        let t = SessionTracker::new(
+            AccessPolicy::lan_only(),
+            Arc::new(move |e| log.lock().unwrap().push(e)),
+        );
+        let peer: SocketAddr = "192.168.1.60:4000".parse().unwrap();
+        for _ in 0..50 {
+            let id = t.accept(peer).expect("accepted");
+            t.finished(
+                id,
+                FinishOutcome::BeforeSession {
+                    error: "connection reset / protocol mismatch".into(),
+                    kind: FailureKind::Other,
+                },
+            );
+        }
+        assert!(t.accept(peer).is_some(), "still allowed");
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, CoreEvent::LockedOut { .. }))
+        );
+    }
+
+    #[test]
+    fn replacing_a_session_announces_old_before_new_and_keeps_new_active() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&events);
+        let t = SessionTracker::new(
+            AccessPolicy::lan_only(),
+            Arc::new(move |e| log.lock().unwrap().push(e)),
+        );
+        let a: SocketAddr = "192.168.1.10:4000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.11:4000".parse().unwrap();
+        let ida = t.accept(a).unwrap();
+        t.take_for_replacement(ida);
+        t.connected(ida);
+
+        let idb = t.accept(b).unwrap();
+        let (old_id, old_peer) = t.take_for_replacement(idb).expect("replaces A");
+        assert_eq!((old_id, old_peer), (ida, a));
+        t.replaced(idb, old_peer);
+        t.connected(idb);
+        assert!(t.in_session());
+
+        // A's task finishing/aborting later must not disturb B.
+        t.finished(
+            ida,
+            FinishOutcome::Session {
+                error: Some("cancelled".into()),
+            },
+        );
+        assert!(t.in_session());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                CoreEvent::ClientConnected(a),
+                CoreEvent::ClientDisconnected {
+                    peer: a,
+                    error: Some("replaced by a newer connection".into())
+                },
+                CoreEvent::ClientConnected(b),
+            ]
+        );
+
+        // Two late-arriving handshakes in sequence: B is replaced by C.
+        let c: SocketAddr = "192.168.1.12:4000".parse().unwrap();
+        let idc = t.accept(c).unwrap();
+        let (old_id, _) = t.take_for_replacement(idc).expect("replaces B");
+        assert_eq!(old_id, idb);
+        t.replaced(idc, b);
+        t.connected(idc);
+        t.finished(
+            idb,
+            FinishOutcome::Session {
+                error: Some("cancelled".into()),
+            },
+        );
+        assert!(t.in_session());
+        t.finished(
+            idc,
+            FinishOutcome::Session {
+                error: None,
+            },
+        );
+        assert!(!t.in_session());
+    }
+
 }

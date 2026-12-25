@@ -5,6 +5,7 @@
 pub use {tokio, tokio_rustls};
 
 mod macros;
+pub mod rdpei;
 
 pub mod autodetect;
 mod builder;
@@ -29,13 +30,13 @@ pub use display::{
 pub use echo::{EchoDvcBridge, EchoRoundTripMeasurement, EchoServerHandle, EchoServerMessage};
 #[cfg(feature = "egfx")]
 pub use gfx::{EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle};
-pub use handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+pub use handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler, TouchEvent};
 #[cfg(feature = "helper")]
 pub use helper::TlsIdentityCtx;
 pub use server::{
     ConnectionHandler, CredentialDecision, CredentialValidationError, CredentialValidator, Credentials,
-    ExactMatchCredentialValidator, PostConnectionAction, RdpServer, RdpServerOptions, RdpServerSecurity, ServerEvent,
-    ServerEventSender, TransportTls,
+    CredentialsRejected, ExactMatchCredentialValidator, PostConnectionAction, RdpServer, RdpServerOptions,
+    RdpServerSecurity, ServerEvent, ServerEventSender, TransportTls, is_authentication_failure,
 };
 pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
 

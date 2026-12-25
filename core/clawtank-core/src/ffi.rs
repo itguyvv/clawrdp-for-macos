@@ -162,6 +162,9 @@ pub enum CtInputKind {
     Button = 5,
     /// `y` = vertical, `x` = horizontal wheel units (120 per notch; +y away from user, +x right).
     Wheel = 6,
+    /// One MS-RDPEI touch contact. `code` = contact id, `flags` = contact flags
+    /// (1 down, 2 update, 4 up, 8 in-range, 0x10 in-contact, 0x20 canceled), `x`, `y` in desktop pixels.
+    Touch = 7,
 }
 
 /// One client input event. Fields not used by `kind` are zero.
@@ -241,6 +244,19 @@ fn input_to_c(event: InputEvent) -> CtInputEvent {
             kind: CtInputKind::Wheel,
             x: horizontal,
             y: vertical,
+            ..base
+        },
+        InputEvent::Touch {
+            contact_id,
+            flags,
+            x,
+            y,
+        } => CtInputEvent {
+            kind: CtInputKind::Touch,
+            code: u16::from(contact_id),
+            flags,
+            x,
+            y,
             ..base
         },
     }
@@ -1237,6 +1253,13 @@ mod tests {
             (e.kind, e.code, e.extended, e.down),
             (CtInputKind::Key, 0x5b, true, false)
         );
+        let e = input_to_c(InputEvent::Touch {
+            contact_id: 2,
+            flags: 0x19,
+            x: -5,
+            y: 40,
+        });
+        assert_eq!((e.kind, e.code, e.flags, e.x, e.y), (CtInputKind::Touch, 2, 0x19, -5, 40));
     }
 
     #[test]

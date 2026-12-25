@@ -26,7 +26,15 @@ final class InputPipeline: @unchecked Sendable {
                 trusted = AXIsProcessTrusted()
                 lastTrustCheck = now
             }
-            if trusted { injector.handle(input) }
+            if trusted {
+                injector.handle(input)
+                if case .touch(_, let flags, _, _) = input, flags & 0x0001 != 0 {
+                    // Press-and-hold fires only if the finger stays still; tick checks that.
+                    self.queue.asyncAfter(deadline: .now() + InputInjector.longPressDelay + 0.05) { [self] in
+                        injector.tick()
+                    }
+                }
+            }
         }
     }
 

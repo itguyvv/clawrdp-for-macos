@@ -177,6 +177,11 @@ typedef enum {
    * `y` = vertical, `x` = horizontal wheel units (120 per notch; +y away from user, +x right).
    */
   CT_INPUT_KIND_WHEEL = 6,
+  /**
+   * One MS-RDPEI touch contact. `code` = contact id, `flags` = contact flags
+   * (1 down, 2 update, 4 up, 8 in-range, 0x10 in-contact, 0x20 canceled), `x`, `y` in desktop pixels.
+   */
+  CT_INPUT_KIND_TOUCH = 7,
 } CtInputKind;
 
 /**

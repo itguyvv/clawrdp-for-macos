@@ -313,6 +313,8 @@ private func rdpServerInputCallback(ctx: UnsafeMutableRawPointer?, event: Unsafe
     case CT_INPUT_KIND_REL_MOVE: .relativeMove(dx: Int(event.x), dy: Int(event.y))
     case CT_INPUT_KIND_BUTTON: .button(Int(event.button), down: event.down)
     case CT_INPUT_KIND_WHEEL: .wheel(vertical: Int(event.y), horizontal: Int(event.x))
+    case CT_INPUT_KIND_TOUCH:
+        .touch(contactId: Int(event.code), flags: event.flags, x: Int(event.x), y: Int(event.y))
     default: nil
     }
     if let input { sink.input(input) }

@@ -17,14 +17,14 @@ use ironrdp_server::{
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info};
 
-use crate::video::VideoHub;
+use crate::video::VideoSession;
 
 pub struct GfxFactory {
-    hub: Arc<VideoHub>,
+    hub: Arc<VideoSession>,
 }
 
 impl GfxFactory {
-    pub fn new(hub: Arc<VideoHub>) -> Self {
+    pub fn new(hub: Arc<VideoSession>) -> Self {
         Self { hub }
     }
 }
@@ -52,7 +52,7 @@ impl GfxServerFactory for GfxFactory {
 }
 
 struct GfxHandler {
-    hub: Arc<VideoHub>,
+    hub: Arc<VideoSession>,
 }
 
 /// Capability sets we offer. IronRDP 0.3 confirms `client & server` flags of the best common

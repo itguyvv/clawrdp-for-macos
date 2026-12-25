@@ -53,7 +53,7 @@ pub enum FileAnswer {
     Error,
 }
 
-pub struct ClipboardHub {
+pub struct ClipboardSession {
     sink: EventSink,
     inner: Mutex<Inner>,
 }
@@ -75,7 +75,7 @@ struct Inner {
     file_contents: HashMap<u32, Option<Vec<u8>>>,
 }
 
-impl ClipboardHub {
+impl ClipboardSession {
     pub fn new(sink: EventSink) -> Self {
         Self {
             sink,
@@ -316,11 +316,11 @@ impl ClipboardHub {
 }
 
 pub struct ClipboardFactory {
-    hub: Arc<ClipboardHub>,
+    hub: Arc<ClipboardSession>,
 }
 
 impl ClipboardFactory {
-    pub fn new(hub: Arc<ClipboardHub>) -> Self {
+    pub fn new(hub: Arc<ClipboardSession>) -> Self {
         Self { hub }
     }
 }
@@ -328,7 +328,7 @@ impl ClipboardFactory {
 impl ServerEventSender for ClipboardFactory {
     fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
         self.hub.lock().sender = Some(sender);
-        ClipboardHub::spawn_timeout_driver(&self.hub);
+        ClipboardSession::spawn_timeout_driver(&self.hub);
     }
 }
 
@@ -345,15 +345,15 @@ impl CliprdrServerFactory for ClipboardFactory {}
 
 #[derive(Debug)]
 struct Backend {
-    hub: Arc<ClipboardHub>,
+    hub: Arc<ClipboardSession>,
     temp_dir: String,
 }
 
 ironrdp_core::impl_as_any!(Backend);
 
-impl std::fmt::Debug for ClipboardHub {
+impl std::fmt::Debug for ClipboardSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClipboardHub").finish_non_exhaustive()
+        f.debug_struct("ClipboardSession").finish_non_exhaustive()
     }
 }
 
@@ -443,4 +443,93 @@ impl CliprdrBackend for Backend {
     // Locks are managed by IronRDP's Cliprdr (it holds them per file list); nothing to do.
     fn on_lock(&mut self, _data_id: LockDataId) {}
     fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
+/// Stable host-facing handle to the *current* clipboard session.
+///
+/// A pending/competing connection has its own [`ClipboardSession`]; host clipboard
+/// operations only ever reach the authenticated active one, switched on promotion.
+pub struct ClipboardHub {
+    sink: EventSink,
+    current: Mutex<Option<Arc<ClipboardSession>>>,
+}
+
+impl ClipboardHub {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            current: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<ClipboardSession>>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Clipboard state for a new connection.
+    pub fn session(&self) -> Arc<ClipboardSession> {
+        Arc::new(ClipboardSession::new(self.sink.clone()))
+    }
+
+    pub fn set_current(&self, session: Arc<ClipboardSession>) {
+        *self.lock() = Some(session);
+    }
+
+    pub fn clear_if(&self, session: &Arc<ClipboardSession>) {
+        let mut current = self.lock();
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, session)) {
+            *current = None;
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&ClipboardSession) -> R, default: R) -> R {
+        let session = self.lock().clone();
+        match session {
+            Some(session) => f(&session),
+            None => default,
+        }
+    }
+
+    pub fn announce(&self, formats: &[Format]) -> bool {
+        self.with(|s| s.announce(formats), false)
+    }
+
+    pub fn provide(&self, data: Option<Vec<u8>>) -> bool {
+        self.with(|s| s.provide(data), false)
+    }
+
+    pub fn request(&self, format: u32) -> bool {
+        self.with(|s| s.request(format), false)
+    }
+
+    pub fn take_data(&self) -> Option<(u32, Option<Vec<u8>>)> {
+        self.with(ClipboardSession::take_data, None)
+    }
+
+    pub fn announce_files(&self, files: &[FileEntry]) -> bool {
+        self.with(|s| s.announce_files(files), false)
+    }
+
+    pub fn answer_file_contents(&self, stream_id: u32, answer: FileAnswer) -> bool {
+        self.with(|s| s.answer_file_contents(stream_id, answer), false)
+    }
+
+    pub fn request_file_contents(&self, index: u32, query: FileQuery) -> Option<u32> {
+        self.with(|s| s.request_file_contents(index, query), None)
+    }
+
+    pub fn take_file_contents(&self, stream_id: u32) -> Option<Option<Vec<u8>>> {
+        self.with(|s| s.take_file_contents(stream_id), None)
+    }
+
+    /// Stops the active session's clipboard relay (host-initiated teardown paths).
+    pub fn session_ended(&self) {
+        self.with(ClipboardSession::session_ended, ());
+    }
+}
+
+impl std::fmt::Debug for ClipboardHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardHub").finish_non_exhaustive()
+    }
 }

@@ -19,7 +19,7 @@
 //! (MS-RDPEGFX 2.2.4.1), which every EGFX client must support.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -94,7 +94,7 @@ pub struct VideoStats {
 }
 
 /// Shared between the EGFX factory/handler (IronRDP side) and the FFI (host side).
-pub struct VideoHub {
+pub struct VideoSession {
     sink: EventSink,
     inner: Mutex<Inner>,
     // Touched from handler callbacks (pipeline mutex held): atomics only.
@@ -134,7 +134,7 @@ fn unpack(v: u32) -> (u16, u16) {
     ((v >> 16) as u16, (v & 0xffff) as u16)
 }
 
-impl VideoHub {
+impl VideoSession {
     pub fn new(sink: EventSink) -> Self {
         Self {
             sink,
@@ -567,5 +567,78 @@ impl VideoHub {
             inner.frames_dropped += 1;
             SubmitResult::NotReady
         }
+    }
+}
+
+/// Stable host-facing handle to the *current* video session's state.
+///
+/// Every connection builds its own [`VideoSession`]; the server swaps it in only after the
+/// connection has authenticated. The host (FFI, tests) keeps this handle for the lifetime of
+/// the server and always talks to the active session, never to a half-open handshake.
+pub struct VideoHub {
+    sink: EventSink,
+    current: Mutex<Option<Arc<VideoSession>>>,
+}
+
+impl VideoHub {
+    pub fn new(sink: EventSink) -> Self {
+        Self {
+            sink,
+            current: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<VideoSession>>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Builds the per-connection state for a new RDP connection.
+    pub fn session(&self) -> Arc<VideoSession> {
+        Arc::new(VideoSession::new(self.sink.clone()))
+    }
+
+    /// Makes `session` the active one (called when its connection authenticates).
+    pub fn set_current(&self, session: Arc<VideoSession>) {
+        *self.lock() = Some(session);
+    }
+
+    /// Forgets the active session if it is `session` (called when that connection ends).
+    pub fn clear_if(&self, session: &Arc<VideoSession>) {
+        let mut current = self.lock();
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, session)) {
+            *current = None;
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&VideoSession) -> R, default: R) -> R {
+        let session = self.lock().clone();
+        match session {
+            Some(session) => f(&session),
+            None => default,
+        }
+    }
+
+    pub fn submit_h264(&self, data: &[u8], keyframe: bool, width: u16, height: u16) -> SubmitResult {
+        self.with(|s| s.submit_h264(data, keyframe, width, height), SubmitResult::NotReady)
+    }
+
+    pub fn submit_bgra(&self, data: &[u8], width: u16, height: u16, stride: usize) -> SubmitResult {
+        self.with(|s| s.submit_bgra(data, width, height, stride), SubmitResult::NotReady)
+    }
+
+    pub fn can_accept(&self) -> bool {
+        self.with(VideoSession::can_accept, false)
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.with(VideoSession::codec, VideoCodec::H264)
+    }
+
+    pub fn stats(&self) -> VideoStats {
+        self.with(VideoSession::stats, VideoStats::default())
+    }
+
+    pub fn session_size(&self) -> (u16, u16) {
+        self.with(VideoSession::session_size, (1920, 1080))
     }
 }

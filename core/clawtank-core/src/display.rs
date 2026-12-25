@@ -22,10 +22,9 @@ use tracing::info;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use crate::access::SessionTracker;
 use crate::pointer::PointerHub;
 use crate::test_pattern;
-use crate::video::VideoHub;
+use crate::video::VideoSession;
 
 const DEFAULT_SIZE: DesktopSize = DesktopSize {
     width: 1920,
@@ -40,20 +39,24 @@ const MIN_SIDE: u16 = 200;
 /// Serves the static test pattern.
 pub struct TestPatternDisplay {
     size: DesktopSize,
-    tracker: Arc<SessionTracker>,
-    video: Arc<VideoHub>,
+    connection: u64,
+    /// Makes this connection the active session (idempotent; called on authentication).
+    promote: Arc<dyn Fn() + Send + Sync>,
+    video: Arc<VideoSession>,
     pointer: Arc<PointerHub>,
 }
 
 impl TestPatternDisplay {
     pub fn new(
-        tracker: Arc<SessionTracker>,
-        video: Arc<VideoHub>,
+        connection: u64,
+        promote: Arc<dyn Fn() + Send + Sync>,
+        video: Arc<VideoSession>,
         pointer: Arc<PointerHub>,
     ) -> Self {
         Self {
             size: DEFAULT_SIZE,
-            tracker,
+            connection,
+            promote,
             video,
             pointer,
         }
@@ -106,9 +109,9 @@ impl RdpServerDisplay for TestPatternDisplay {
     }
 
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
-        self.tracker.session_started();
+        (self.promote)();
         let (tx, rx) = unbounded_channel();
-        self.pointer.attach(tx);
+        self.pointer.attach(self.connection, tx);
         Ok(Box::new(TestPatternUpdates {
             size: self.size,
             sent: false,

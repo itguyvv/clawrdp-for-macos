@@ -10,6 +10,7 @@ use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_cliprdr::backend::ClipboardMessage;
+use ironrdp_connector::ConnectorErrorKind;
 use ironrdp_core::{decode, encode_vec, impl_as_any};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
@@ -42,7 +43,70 @@ use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 #[cfg(feature = "egfx")]
 use crate::gfx::{EgfxServerMessage, GfxServerFactory};
 use crate::handler::RdpServerInputHandler;
+use crate::rdpei::RdpeiServer;
 use crate::{SoundServerFactory, builder, capabilities};
+
+/// Marker placed in the error chain when the client's credentials were rejected
+/// (wrong username/password). Distinguishes real authentication failures from transport,
+/// TLS, protocol-negotiation and handshake-abort errors, which must not count toward
+/// the login-failure lockout.
+#[derive(Debug)]
+pub struct CredentialsRejected;
+
+impl fmt::Display for CredentialsRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("credentials rejected")
+    }
+}
+
+impl core::error::Error for CredentialsRejected {}
+
+/// Whether `error` (or anything in its source chain) represents a rejected username/password.
+/// Only these failures should count toward the brute-force lockout.
+pub fn is_authentication_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<CredentialsRejected>()
+            || cause
+                .downcast_ref::<ironrdp_connector::sspi::Error>()
+                .is_some_and(is_auth_sspi_error)
+            // TLS-mode (non-CredSSP) credential mismatch is reported as a connector error
+            // with the reason/context "invalid credentials" (ironrdp-acceptor 0.10).
+            || cause
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("invalid credentials")
+    })
+}
+
+fn is_auth_sspi_error(error: &ironrdp_connector::sspi::Error) -> bool {
+    matches!(
+        error.error_type,
+        ironrdp_connector::sspi::ErrorKind::LogonDenied
+            | ironrdp_connector::sspi::ErrorKind::UnknownCredentials
+            | ironrdp_connector::sspi::ErrorKind::NoCredentials
+    )
+}
+
+/// Adds the [`CredentialsRejected`] marker to credential failures while leaving every other
+/// error untouched. `context` is added to all errors for diagnostics.
+fn is_auth_connector_error(error: &ironrdp_connector::ConnectorError) -> bool {
+    match error.kind() {
+        ConnectorErrorKind::Credssp(e) => is_auth_sspi_error(e),
+        ConnectorErrorKind::AccessDenied => true,
+        _ => error.to_string().to_ascii_lowercase().contains("invalid credentials"),
+    }
+}
+
+fn with_auth_context<T>(
+    result: ironrdp_connector::ConnectorResult<T>,
+    context: &'static str,
+) -> Result<T> {
+    result.map_err(|e| {
+        let rejected = is_auth_connector_error(&e);
+        let err = anyhow::Error::new(e).context(context);
+        if rejected { err.context(CredentialsRejected) } else { err }
+    })
+}
 
 /// TCP listen backlog size for the RDP server socket.
 const LISTENER_BACKLOG: u32 = 1024;
@@ -300,8 +364,10 @@ impl RdpServerSecurity {
     }
 }
 
+type SharedInputHandler = Arc<std::sync::Mutex<Box<dyn RdpServerInputHandler>>>;
+
 struct AInputHandler {
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    handler: SharedInputHandler,
 }
 
 impl_as_any!(AInputHandler);
@@ -326,10 +392,10 @@ impl dvc::DvcProcessor for AInputHandler {
 
         match decode(payload).map_err(|e| decode_err!(e))? {
             ClientPdu::Mouse(pdu) => {
-                let handler = Arc::clone(&self.handler);
-                task::spawn_blocking(move || {
-                    handler.blocking_lock().mouse(pdu.into());
-                });
+                self.handler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mouse(pdu.into());
             }
         }
 
@@ -434,7 +500,7 @@ pub enum TransportTls {
 pub struct RdpServer {
     opts: RdpServerOptions,
     // FIXME: replace with a channel and poll/process the handler?
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    handler: SharedInputHandler,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     static_channels: StaticChannelSet,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
@@ -448,6 +514,9 @@ pub struct RdpServer {
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: Option<Credentials>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
+    /// Called once, after credentials and capabilities were accepted, just before the
+    /// interactive session loop starts (ClawTank patch: promote a session / replace the old one).
+    authenticated_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     local_addr: Option<SocketAddr>,
     autodetect: Option<AutoDetectManager>,
     connection_handler: Option<Box<dyn ConnectionHandler>>,
@@ -535,7 +604,7 @@ impl RdpServer {
         }
         Self {
             opts,
-            handler: Arc::new(Mutex::new(handler)),
+            handler: Arc::new(std::sync::Mutex::new(handler)),
             display: Arc::new(Mutex::new(display)),
             static_channels: StaticChannelSet::new(),
             sound_factory,
@@ -549,6 +618,7 @@ impl RdpServer {
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             creds: None,
             credential_validator: None,
+            authenticated_handler: None,
             local_addr: None,
             autodetect: None,
             connection_handler,
@@ -583,6 +653,12 @@ impl RdpServer {
     /// Not used for CredSSP/Hybrid connections (those use pre-loaded credentials).
     pub fn set_credential_validator(&mut self, validator: Option<Arc<dyn CredentialValidator>>) {
         self.credential_validator = validator;
+    }
+
+    /// Set the callback invoked once the connection has authenticated and negotiated its
+    /// capabilities, right before the session loop begins.
+    pub fn set_authenticated_handler(&mut self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.authenticated_handler = handler;
     }
 
     pub fn event_sender(&self) -> &mpsc::UnboundedSender<ServerEvent> {
@@ -688,6 +764,7 @@ impl RdpServer {
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
             })
+            .with_dynamic_channel(RdpeiServer::new(Arc::clone(&self.handler)))
             .with_dynamic_channel(DisplayControlServer::new(Box::new(dcs_backend)));
 
         let dvc = {
@@ -834,13 +911,10 @@ impl RdpServer {
                         RdpServerSecurity::Hybrid((acceptor, _)) => acceptor,
                         RdpServerSecurity::None => unreachable!(),
                     };
-                    let accept = match tls_acceptor.accept(stream).await {
-                        Ok(accept) => accept,
-                        Err(e) => {
-                            warn!("Failed to TLS accept: {}", e);
-                            return Ok(());
-                        }
-                    };
+                    let accept = tls_acceptor
+                        .accept(stream)
+                        .await
+                        .context("failed to accept TLS connection")?;
                     self.finalize_after_upgrade(TokioFramed::new(accept), acceptor, "TLS connection")
                         .await?;
                 }
@@ -883,15 +957,18 @@ impl RdpServer {
             // uses this value in practice.
             let client_name = "rdp-client".to_owned();
 
-            ironrdp_acceptor::accept_credssp(
-                &mut framed,
-                &mut acceptor,
-                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
-                client_name.into(),
-                pub_key.clone(),
-                None,
-            )
-            .await?;
+            with_auth_context(
+                ironrdp_acceptor::accept_credssp(
+                    &mut framed,
+                    &mut acceptor,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    client_name.into(),
+                    pub_key.clone(),
+                    None,
+                )
+                .await,
+                "CredSSP authentication failed",
+            )?;
         }
 
         let framed = self.accept_finalize(framed, acceptor).await?;
@@ -1380,7 +1457,7 @@ impl RdpServer {
                     Ok(CredentialDecision::Reject) => {
                         warn!("Credential validation rejected");
                         send_access_denied(result.io_channel_id, result.user_channel_id, writer).await?;
-                        bail!("credential validation rejected");
+                        Err(anyhow::Error::new(CredentialsRejected).context("credential validation rejected"))?;
                     }
                     Err(e) => {
                         error!(error = %e, "Credential validator backend error");
@@ -1507,6 +1584,12 @@ impl RdpServer {
         let encoder = UpdateEncoder::new(desktop_size, surface_flags, update_codecs, self.opts.max_request_size)
             .context("failed to initialize update encoder")?;
 
+        // ClawTank patch: the client is authenticated and the session is about to start.
+        // This is the point where a new connection may replace the previous active session.
+        if let Some(handler) = &self.authenticated_handler {
+            handler();
+        }
+
         let state = self
             .client_loop(
                 reader,
@@ -1554,7 +1637,7 @@ impl RdpServer {
 
     async fn handle_fastpath(&mut self, input: FastPathInput) {
         for event in input.input_events().iter().copied() {
-            let mut handler = self.handler.lock().await;
+            let mut handler = self.handler.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 FastPathInputEvent::KeyboardEvent(flags, key) => {
                     handler.keyboard((key, flags).into());
@@ -1714,7 +1797,7 @@ impl RdpServer {
 
     async fn handle_input_event(&mut self, input: InputEventPdu) {
         for event in input.0 {
-            let mut handler = self.handler.lock().await;
+            let mut handler = self.handler.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 ironrdp_pdu::input::InputEvent::ScanCode(key) => {
                     handler.keyboard((key.key_code, key.flags).into());
@@ -1750,9 +1833,10 @@ impl RdpServer {
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
         loop {
-            let (new_framed, result) = ironrdp_acceptor::accept_finalize(framed, &mut acceptor)
-                .await
-                .context("failed to accept client during finalize")?;
+            let (new_framed, result) = with_auth_context(
+                ironrdp_acceptor::accept_finalize(framed, &mut acceptor).await,
+                "failed to accept client during finalize",
+            )?;
 
             let (mut reader, mut writer) = split_tokio_framed(new_framed);
 

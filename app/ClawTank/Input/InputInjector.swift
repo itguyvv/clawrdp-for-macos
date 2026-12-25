@@ -40,6 +40,9 @@ enum ClientInput: Equatable, Sendable {
     case relativeMove(dx: Int, dy: Int)
     case button(Int, down: Bool)
     case wheel(vertical: Int, horizontal: Int)
+    /// One MS-RDPEI touch contact. `flags`: 1 down, 2 update, 4 up, 8 in-range,
+    /// 0x10 in-contact, 0x20 canceled. `x`, `y` in session pixels.
+    case touch(contactId: Int, flags: UInt32, x: Int, y: Int)
 }
 
 final class InputInjector {
@@ -65,6 +68,44 @@ final class InputInjector {
 
     private var lastClick: Click?
     private var scrollRemainder = (vertical: 0.0, horizontal: 0.0)
+
+    // Touch (MS-RDPEI) state. Contacts are tracked in display points; one finger acts as a
+    // click/drag (with press-and-hold → right click), two fingers pan by centroid motion or
+    // zoom by changing separation, and a quick two-finger tap is a right click.
+    private struct TouchContact {
+        var point: CGPoint
+        let start: CGPoint
+        let started: TimeInterval
+        var moved = false
+        var longPressed = false
+    }
+    private struct TwoFingerGesture {
+        let first: Int
+        let second: Int
+        var initialDistance: CGFloat
+        var lastDistance: CGFloat
+        var lastCentroid: CGPoint
+        var lastPoint: CGPoint
+        let initialCentroid: CGPoint
+        let started: TimeInterval
+        var zooming = false
+        var zoomAccumulator: CGFloat = 0
+        var panned = false
+    }
+    private enum TouchMode {
+        case idle
+        case single(Int, held: Bool)
+        case twoFinger(TwoFingerGesture)
+    }
+    static let longPressDelay: TimeInterval = 0.5
+    static let touchSlop: CGFloat = 6
+    private static let touchDown: UInt32 = 0x0001
+    private static let touchUpdate: UInt32 = 0x0002
+    private static let touchUp: UInt32 = 0x0004
+    private static let touchCanceled: UInt32 = 0x0020
+    private var touches: [Int: TouchContact] = [:]
+    private var touchMode: TouchMode = .idle
+    private var panRemainder = (x: 0.0, y: 0.0)
 
     init(mapper: CoordinateMapper, swapControlCommand: Bool, poster: EventPoster = SystemEventPoster()) {
         self.mapper = mapper
@@ -93,11 +134,23 @@ final class InputInjector {
             move(to: mapper.clamp(CGPoint(x: position.x + Double(dx) / scale, y: position.y + Double(dy) / scale)))
         case let .button(button, down): self.button(button, down: down)
         case let .wheel(vertical, horizontal): wheel(vertical: vertical, horizontal: horizontal)
+        case let .touch(contactId, flags, x, y):
+            touch(contactId: contactId, flags: flags,
+                  at: mapper.displayPoint(sessionX: Double(x), sessionY: Double(y)))
         }
     }
 
     /// Releases every held key and button (call on disconnect).
     func releaseAll() {
+        // End any in-flight touch sequence first: lift its left/right buttons through the
+        // normal paths, then clear the contact table.
+        if case .single(let id, let held) = touchMode, held, let contact = touches[id] {
+            position = contact.point
+            button(0, down: false)
+        }
+        touches.removeAll()
+        touchMode = .idle
+        panRemainder = (0, 0)
         for button in heldButtons.sorted() { self.button(button, down: false) }
         for key in heldKeys.sorted() {
             heldKeys.remove(key)
@@ -153,6 +206,222 @@ final class InputInjector {
         // just released (seen live: "é" typed with Shift after Shift+1).
         event.flags = currentFlags
         poster.post(event)
+    }
+
+    // MARK: Touch
+
+    private func touch(contactId: Int, flags: UInt32, at point: CGPoint) {
+        let down = flags & Self.touchDown != 0
+        let up = flags & Self.touchUp != 0
+        let canceled = flags & Self.touchCanceled != 0
+        let now = ProcessInfo.processInfo.systemUptime
+        let clamped = mapper.clamp(point)
+
+        if down {
+            // Ignore extra fingers while a gesture is active; a third finger ends a two-finger
+            // gesture cleanly instead of being mistaken for a new one.
+            if touches[contactId] == nil {
+                touches[contactId] = TouchContact(point: clamped, start: clamped, started: now)
+            }
+            switch touchMode {
+            case .idle:
+                guard touches.count == 1 else { return }
+                // Do not press yet: a second finger may arrive for a pan/pinch, a tap is
+                // clicked on lift, and a drag begins once the finger leaves the slop area.
+                move(to: clamped)
+                touchMode = .single(contactId, held: false)
+            case .single(let first, let held):
+                guard contactId != first, touches.count == 2,
+                      let firstPoint = touches[first]?.point else { return }
+                if held { button(0, down: false) }
+                let centroid = midpoint(firstPoint, clamped)
+                let separation = distance(firstPoint, clamped)
+                touchMode = .twoFinger(TwoFingerGesture(
+                    first: first, second: contactId,
+                    initialDistance: separation, lastDistance: separation,
+                    lastCentroid: centroid, lastPoint: centroid,
+                    initialCentroid: centroid, started: now))
+            case .twoFinger:
+                // Third finger: cancel the gesture, lifting any pointer button.
+                endTwoFingerGesture(canceled: true, now: now)
+            }
+            return
+        }
+
+        // UPDATE or UP on an unknown contact (e.g. after a lost frame): ignore safely.
+        guard touches[contactId] != nil else { return }
+
+        if up {
+            switch touchMode {
+            case .single(let id, let held) where id == contactId:
+                let contact = touches[contactId]!
+                touches.removeValue(forKey: contactId)
+                if held {
+                    if !canceled { position = clamped }
+                    button(0, down: false)
+                } else if !contact.longPressed && !canceled {
+                    // A tap: press and lift at the touch point. Going through `button`
+                    // keeps double/triple-tap click counts working.
+                    position = clamped
+                    button(0, down: true)
+                    button(0, down: false)
+                }
+                touchMode = .idle
+            case .twoFinger:
+                touches.removeValue(forKey: contactId)
+                finishTwoFingerIfDone(now: now, canceled: canceled)
+            default:
+                touches.removeValue(forKey: contactId)
+            }
+            if touches.isEmpty, case .idle = touchMode {
+                panRemainder = (0, 0)
+            }
+            return
+        }
+
+        // UPDATE
+        touches[contactId]?.point = clamped
+        switch touchMode {
+        case .single(let id, let held) where id == contactId:
+            guard var contact = touches[id] else { return }
+            if distance(contact.start, clamped) > Self.touchSlop { contact.moved = true }
+            touches[id] = contact
+            if held {
+                move(to: clamped)
+            } else if contact.moved && !contact.longPressed {
+                // Crossed the slop threshold: now it is a drag. Position the pointer on the
+                // finger, press, and keep drag events flowing on later updates.
+                move(to: clamped)
+                button(0, down: true)
+                touchMode = .single(id, held: true)
+            } else if contact.longPressed {
+                move(to: clamped)
+            }
+        case .twoFinger(var gesture):
+            guard contactId == gesture.first || contactId == gesture.second else { return }
+            guard let firstPoint = touches[gesture.first]?.point,
+                  let secondPoint = touches[gesture.second]?.point else { return }
+            let centroid = midpoint(firstPoint, secondPoint)
+            let separation = distance(firstPoint, secondPoint)
+            // Decide pinch vs pan from the displacement since the gesture started, not just
+            // the last frame: when one finger's update arrives before the other's, the
+            // interim separation changes even though the two fingers are moving together.
+            // A pinch changes separation much more than the centroid moves; a pan moves the
+            // centroid while keeping the spacing roughly stable.
+            let separationChange = abs(separation - gesture.initialDistance)
+            let centroidTravel = distance(gesture.initialCentroid, centroid)
+            if !gesture.zooming,
+               separationChange > max(Self.touchSlop, gesture.initialDistance * 0.08),
+               separationChange > centroidTravel * 1.5 {
+                gesture.zooming = true
+                gesture.zoomAccumulator = 0
+            }
+            if gesture.zooming {
+                let delta = separation - gesture.lastDistance
+                gesture.zoomAccumulator += delta / max(gesture.initialDistance, 40)
+                while gesture.zoomAccumulator >= 0.18 {
+                    postZoomShortcut(in: true)
+                    gesture.zoomAccumulator -= 0.18
+                }
+                while gesture.zoomAccumulator <= -0.18 {
+                    postZoomShortcut(in: false)
+                    gesture.zoomAccumulator += 0.18
+                }
+                gesture.lastDistance = separation
+            } else {
+                let dx = centroid.x - gesture.lastCentroid.x
+                let dy = centroid.y - gesture.lastCentroid.y
+                if abs(dx) > 0.01 || abs(dy) > 0.01 {
+                    gesture.panned = true
+                    panRemainder.x += dx
+                    panRemainder.y += dy
+                    let px = panRemainder.x.rounded(.towardZero)
+                    let py = panRemainder.y.rounded(.towardZero)
+                    panRemainder.x -= px
+                    panRemainder.y -= py
+                    if px != 0 || py != 0 {
+                        postTouchScroll(dx: px, dy: py, at: centroid)
+                    }
+                }
+                gesture.lastDistance = separation
+            }
+            gesture.lastCentroid = centroid
+            gesture.lastPoint = centroid
+            touchMode = .twoFinger(gesture)
+        default:
+            break
+        }
+    }
+
+    /// Fires the press-and-hold right click for a still finger. Call shortly after touch
+    /// down; it is safe to call at any time (it does nothing unless a still finger is down).
+    func tick(_ now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard case .single(let id, let held) = touchMode, !held,
+              let contact = touches[id], !contact.longPressed, !contact.moved,
+              now - contact.started >= Self.longPressDelay else { return }
+        // Press-and-hold: open the context menu with a right click at the finger's position.
+        // Further movement only moves the pointer (no drag) until the finger lifts.
+        touches[id]?.longPressed = true
+        position = contact.point
+        button(1, down: true)
+        button(1, down: false)
+    }
+
+    private func finishTwoFingerIfDone(now: TimeInterval, canceled: Bool) {
+        guard touches.count < 2 else { return }
+        endTwoFingerGesture(canceled: canceled, now: now)
+    }
+
+    /// Ends the two-finger gesture: a still, quick lift with no pan/zoom is a right click;
+    /// otherwise any finger still down is ignored until it lifts so it cannot turn a scroll
+    /// into an accidental drag.
+    private func endTwoFingerGesture(canceled: Bool, now: TimeInterval) {
+        if case .twoFinger(let gesture) = touchMode {
+            let duration = now - gesture.started
+            let drift = distance(gesture.initialCentroid, gesture.lastCentroid)
+            let still = !gesture.panned && !gesture.zooming && drift < Self.touchSlop
+            if !canceled && still && duration < 0.35 {
+                position = gesture.lastPoint
+                button(1, down: true)
+                button(1, down: false)
+            }
+        }
+        touchMode = .idle
+    }
+
+    private func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+    }
+
+    private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        hypot(b.x - a.x, b.y - a.y)
+    }
+
+    /// Touch-style pan: content follows the fingers, so both wheel axes use the centroid delta
+    /// directly (matching the sign convention in `wheel(vertical:horizontal:)`).
+    private func postTouchScroll(dx: CGFloat, dy: CGFloat, at point: CGPoint) {
+        guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                  wheel1: Int32(dy.rounded()), wheel2: Int32(dx.rounded()), wheel3: 0) else {
+            return
+        }
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.location = point
+        event.flags = currentFlags
+        position = mapper.clamp(point)
+        poster.post(event)
+    }
+
+    /// Pinch is delivered as the macOS zoom shortcut (⌘= / ⌘-), which zooms in Safari, Preview,
+    /// Photos, Finder and most document viewers without private gesture APIs.
+    private func postZoomShortcut(in zoomIn: Bool) {
+        let key: CGKeyCode = zoomIn ? CGKeyCode(kVK_ANSI_Equal) : CGKeyCode(kVK_ANSI_Minus)
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else {
+                continue
+            }
+            event.flags = currentFlags.union(.maskCommand)
+            poster.post(event)
+        }
     }
 
     // MARK: Mouse

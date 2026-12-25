@@ -2,8 +2,8 @@
 //! cursor baked into the video, no round-trip lag when moving the mouse).
 //!
 //! The host pushes the current shape whenever it changes. The hub remembers the latest one so
-//! a session that starts later gets it immediately, and forwards updates to the session's
-//! display stream (see `display.rs`).
+//! a session that starts later gets it immediately, and forwards updates to the active
+//! session's display stream (see `display.rs`). Only the authenticated session receives it.
 
 use std::sync::Mutex;
 
@@ -20,7 +20,8 @@ pub struct PointerHub {
 
 #[derive(Default)]
 struct Inner {
-    session: Option<UnboundedSender<DisplayUpdate>>,
+    /// Connection id and display stream of the active session.
+    session: Option<(u64, UnboundedSender<DisplayUpdate>)>,
     current: Option<DisplayUpdate>,
 }
 
@@ -30,17 +31,25 @@ impl PointerHub {
     }
 
     /// A session's display stream started; it receives the current shape right away.
-    pub fn attach(&self, session: UnboundedSender<DisplayUpdate>) {
+    pub fn attach(&self, connection: u64, session: UnboundedSender<DisplayUpdate>) {
         let mut inner = self.lock();
         if let Some(current) = inner.current.clone() {
             let _ = session.send(current);
         }
-        inner.session = Some(session);
+        inner.session = Some((connection, session));
+    }
+
+    /// Detaches `connection` if it is the one currently receiving pointer updates.
+    pub fn detach(&self, connection: u64) {
+        let mut inner = self.lock();
+        if inner.session.as_ref().is_some_and(|(id, _)| *id == connection) {
+            inner.session = None;
+        }
     }
 
     fn publish(&self, update: DisplayUpdate) {
         let mut inner = self.lock();
-        if let Some(session) = &inner.session
+        if let Some((_, session)) = &inner.session
             && session.send(update.clone()).is_err()
         {
             inner.session = None;
@@ -91,7 +100,7 @@ mod tests {
         assert!(hub.set(&[0; 16], 2, 2, 1, 1));
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        hub.attach(tx);
+        hub.attach(1, tx);
         assert!(matches!(rx.try_recv(), Ok(DisplayUpdate::RGBAPointer(p)) if p.hot_x == 1));
         hub.hide();
         assert!(matches!(rx.try_recv(), Ok(DisplayUpdate::HidePointer)));

@@ -43,6 +43,18 @@ pub enum MouseEvent {
     RelMove { x: i32, y: i32 },
 }
 
+/// Touch contact event decoded from MS-RDPEI ([MS-RDPEI] 2.2.3.3).
+///
+/// `flags` carries the `contactFlags` bits: DOWN `0x0001`, UPDATE `0x0002`, UP `0x0004`,
+/// INRANGE `0x0008`, INCONTACT `0x0010`, CANCELED `0x0020`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchEvent {
+    pub contact_id: u8,
+    pub x: i32,
+    pub y: i32,
+    pub flags: u32,
+}
+
 /// Input Event Handler for an RDP server
 ///
 /// Whenever the RDP server will receive an input event from a client, the relevant callback from
@@ -75,6 +87,8 @@ pub enum MouseEvent {
 pub trait RdpServerInputHandler: Send {
     fn keyboard(&mut self, event: KeyboardEvent);
     fn mouse(&mut self, event: MouseEvent);
+    /// MS-RDPEI touch contact (default: ignored).
+    fn touch(&mut self, _event: TouchEvent) {}
 }
 
 impl From<(u8, fast_path::KeyboardFlags)> for KeyboardEvent {
