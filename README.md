@@ -31,6 +31,7 @@ ClawTank is a native RDP server for macOS. Connect from any standard Remote Desk
 - **Fits your screen:** the desktop resizes live to the client's window. Retina virtual displays give crisp text, and a headless Mac needs no dummy HDMI plug.
 - **Feels local:**
   - keyboard and mouse, including scroll, middle and back/forward buttons
+  - touch on tablets and phones: tap, drag, press-and-hold for right click, two-finger scroll and pinch zoom
   - cursor shapes drawn on the client
   - system audio, two-way clipboard (text, rich text, images)
   - copy and paste of files and folders
