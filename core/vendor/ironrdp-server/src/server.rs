@@ -576,6 +576,17 @@ enum RunState {
     DeactivationReactivation { desktop_size: DesktopSize },
 }
 
+/// 16 cookie bytes derived from a time seed (binding tag, not a secret).
+fn security_chunk_iter(seed: u64) -> impl Iterator<Item = u8> {
+    let mut state = seed ^ 0xa5a5_5a5a_dead_beef;
+    std::iter::from_fn(move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        Some((state >> 33) as u8)
+    })
+}
+
 impl RdpServer {
     #[expect(
         clippy::too_many_arguments,
@@ -1374,6 +1385,65 @@ impl RdpServer {
         Ok(RunState::Continue)
     }
 
+    /// Sends an Initiate Multitransport Request PDU (reliable RDPEUDP2 transport).
+    /// Best-effort: a client that doesn't support it just ignores the unknown PDU
+    /// (it rides the I/O channel after licensing, like the spec's server flow).
+    async fn send_multitransport_request<W: FramedWrite>(
+        writer: &mut Framed<W>,
+        io_channel_id: u16,
+        user_channel_id: u16,
+    ) {
+        use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+        use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
+
+        // Non-crypto binding tags: uniqueness is all that's needed (DTLS provides
+        // the actual security).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let request_id = (nanos ^ (nanos >> 17)) as u32 | 1;
+        let mut security_cookie = [0u8; 16];
+        for (i, b) in security_chunk_iter(nanos).into_iter().take(16).enumerate() {
+            security_cookie[i] = b;
+        }
+
+        let pdu = MultitransportRequestPdu {
+            security_header: BasicSecurityHeader {
+                flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+            },
+            request_id,
+            requested_protocol: RequestedProtocol::UdpFecR,
+            security_cookie,
+        };
+        let encoded = match ironrdp_core::encode_vec(&pdu) {
+            Ok(data) => data,
+            Err(e) => {
+                warn!(error = %e, "failed to encode Multitransport Request");
+                return;
+            }
+        };
+        // MCS SendData on the I/O channel (TPKT-wrapped), like every other
+        // server-to-client slow-path PDU — a bare write would corrupt framing.
+        let mcs_pdu = SendDataIndication {
+            initiator_id: user_channel_id,
+            channel_id: io_channel_id,
+            user_data: encoded.into(),
+        };
+        let msg = match ironrdp_core::encode_vec(&X224(mcs_pdu)) {
+            Ok(data) => data,
+            Err(e) => {
+                warn!(error = %e, "failed to encode Multitransport Request MCS frame");
+                return;
+            }
+        };
+        if let Err(e) = writer.write_all(&msg).await {
+            warn!(error = %e, "failed to write Multitransport Request");
+        } else {
+            info!(request_id, "Multitransport Request sent (UDP reliable/RDPEUDP2)");
+        }
+    }
+
     async fn client_loop<R, W>(
         &mut self,
         reader: &mut Framed<R>,
@@ -1388,6 +1458,14 @@ impl RdpServer {
         W: FramedWrite,
     {
         debug!("Starting client loop");
+
+        // Bootstrap the UDP tunnel ([MS-RDPBCGR] 5.4.1): the GCC block advertised
+        // SOFTSYNC_TCP_TO_UDP, so the client processes this request, dials DTLS on
+        // our UDP port and runs RDPUDP2 (reliable) there. Input moves off TCP → no
+        // TCP head-of-line blocking on the input path. Graphics stay on TCP until
+        // the lossy/FEC channel lands (P4).
+        Self::send_multitransport_request(writer, io_channel_id, user_channel_id).await;
+
         let mut display_updates = self.display.lock().await.updates().await?;
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();

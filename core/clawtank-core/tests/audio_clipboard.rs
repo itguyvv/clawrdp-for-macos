@@ -273,6 +273,16 @@ async fn audio_and_clipboard_round_trip() {
             continue;
         };
         let (action, payload) = read.unwrap();
+        // The server sends an Initiate Multitransport Request PDU on the I/O channel
+        // ([MS-RDPBCGR] 5.4.1) right after session start. The mock client ignores it
+        // (real mstsc responds by dialing the UDP tunnel).
+        if matches!(action, ironrdp_pdu::Action::X224)
+            && payload.len() >= 28
+            && u16::from_le_bytes([payload[0], payload[1]]) == 0x0002 // TRANSPORT_REQ
+            && u16::from_le_bytes([payload[2], payload[3]]) == 0 // flags_hi == 0
+        {
+            continue;
+        }
         for out in stage.process(&mut image, action, &payload).unwrap() {
             if let ActiveStageOutput::ResponseFrame(bytes) = out {
                 session.write_all(&bytes).await.unwrap();

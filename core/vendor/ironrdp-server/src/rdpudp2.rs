@@ -58,6 +58,8 @@ pub mod consts {
     pub const SYN_MIN_LEN: usize = MIN_MTU as usize;
     /// SYN flag bits (FEC header `flags` field, big endian).
     pub const FLAG_SYN: u16 = 0x0001;
+    /// ACK flag for the SYNACK FEC header (reference: FLAG_SYN|FLAG_ACK|FLAG_SYNEX).
+    pub const FLAG_ACK: u16 = 0x0004;
     pub const FLAG_CORRELATION_ID: u16 = 0x0800;
     pub const FLAG_SYNEX: u16 = 0x1000;
 }
@@ -204,8 +206,7 @@ pub fn build_syn_ack(
     let mut out = vec![0u8; consts::SYNACK_SIZE];
     out[0..4].copy_from_slice(&client_initial.to_be_bytes()); // snSourceAck
     out[4..6].copy_from_slice(&server_receive_window.to_be_bytes());
-    let ack_flags: u16 =
-        syn_flags::SYN | syn_flags::CORRELATION_ID | syn_flags::SYNEX;
+    let ack_flags: u16 = consts::FLAG_SYN | consts::FLAG_ACK | consts::FLAG_SYNEX;
     out[6..8].copy_from_slice(&ack_flags.to_be_bytes());
     out[8..12].copy_from_slice(&server_initial_sequence.to_be_bytes());
     out[12..14].copy_from_slice(&mtu.to_be_bytes()); // upstream MTU
