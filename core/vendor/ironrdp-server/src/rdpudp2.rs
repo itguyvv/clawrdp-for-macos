@@ -216,6 +216,73 @@ pub fn build_syn_ack(
     Some((out, mtu))
 }
 
+/// Parsed v3 SYN info (mirrors `rdpudp_accept` + `rdpudp_get_syn_cookie_hash`).
+pub struct SynInfo {
+    pub mtu: u16,
+    pub peer_window: u16,
+    /// The 32-byte cookie hash (SHA-256 of the Multitransport Request's
+    /// securityCookie) carried by mstsc's SYN. `None` when absent.
+    pub cookie_hash: Option<[u8; 32]>,
+}
+
+/// Parses a v3 SYN per the reference wire layout:
+/// snSourceAck(4BE) window(2BE) flags(2BE) initial(4BE) upMtu(2BE) downMtu(2BE)
+/// [correlationId(32) if CORRELATION_ID] synExFlags(2BE) version(2BE) [cookieHash(32)].
+/// The cookieHash position depends on the CORRELATION_ID flag, exactly like
+/// `rdpudp_get_syn_cookie_hash` (freerdp_rdpudp.c:3411).
+pub fn parse_syn(datagram: &[u8]) -> Option<SynInfo> {
+    if !is_syn(datagram) || datagram.len() < consts::SYN_MIN_LEN {
+        return None;
+    }
+    let flags = u16::from_be_bytes([datagram[6], datagram[7]]);
+    let window = u16::from_be_bytes([datagram[4], datagram[5]]);
+    let up_mtu = u16::from_be_bytes([datagram[12], datagram[13]]);
+    let down_mtu = u16::from_be_bytes([datagram[14], datagram[15]]);
+
+    let mut pos = 16usize;
+    let mut cookie_hash = None;
+    if flags & syn_flags::CORRELATION_ID != 0 {
+        // 2.2.2.9: mstsc carries the cookieHash as the SYN correlation id.
+        if pos + 32 > datagram.len() {
+            return None;
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&datagram[pos..pos + 32]);
+        cookie_hash = Some(h);
+        pos += 32;
+    }
+    if pos + 4 > datagram.len() {
+        return None;
+    }
+    let syn_ex_flags = u16::from_be_bytes([datagram[pos], datagram[pos + 1]]);
+    let version = u16::from_be_bytes([datagram[pos + 2], datagram[pos + 3]]);
+    pos += 4;
+    if syn_ex_flags & consts::VERSION_INFO_VALID == 0 || version != consts::PROTOCOL_VERSION_3 {
+        return None;
+    }
+    // Without the CORRELATION_ID flag the cookieHash follows the SYNEX payload.
+    if cookie_hash.is_none() {
+        if pos + 32 > datagram.len() {
+            return None;
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&datagram[pos..pos + 32]);
+        cookie_hash = Some(h);
+    }
+
+    let mut mtu = up_mtu.min(down_mtu);
+    if mtu > consts::MTU {
+        mtu = consts::MTU;
+    }
+    if mtu < consts::MIN_MTU {
+        mtu = consts::MIN_MTU;
+    }
+    if (datagram.len() as u16) < mtu {
+        return None; // shorter than the negotiated MTU: possible spoof
+    }
+    Some(SynInfo { mtu, peer_window: window, cookie_hash })
+}
+
 /// Reliable-datagram server state for one established UDP tunnel (v3). This is the
 /// simplified port described in the module docs: reorder + cumulative short ACKs for the
 /// client's DATA, sequence-numbered DATA sends with retransmission, no FEC/lossy mode.
