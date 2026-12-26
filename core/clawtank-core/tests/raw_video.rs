@@ -1,7 +1,8 @@
 //! End-to-end test for clients without H.264 (the Windows App on Android/iOS advertises EGFX
 //! with `AVC_DISABLED`). The server must keep the flag in the confirmed capabilities, never
 //! send AVC420, report `VideoCodec::Raw`, and deliver raw frames as a hybrid of lossless
-//! ClearCodec tiles (flat UI/text areas) and RemoteFX Progressive `TILE_SIMPLE` tiles (busy
+//! With `CLAWTANK_RAW_PROGRESSIVE=1`: ClearCodec tiles (flat UI/text areas) and RemoteFX
+//! Progressive `TILE_SIMPLE` tiles (busy
 //! areas) that reconstruct the submitted picture, sending only changed tiles afterwards.
 
 #[path = "support/client.rs"]
@@ -50,6 +51,9 @@ fn frame(marker: bool) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn avc_disabled_client_gets_clearcodec_frames() {
+    // The hybrid path is production-disabled; this end-to-end test exercises it explicitly.
+    // SAFETY: single-threaded test setup, before any threads read the value.
+    unsafe { std::env::set_var("CLAWTANK_RAW_PROGRESSIVE", "1") };
     let events: Arc<Mutex<Vec<CoreEvent>>> = Arc::default();
     let log = Arc::clone(&events);
     let config = ServerConfig {

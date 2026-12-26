@@ -13,21 +13,18 @@
 //!   touch atomics (never `inner`).
 //!
 //! Clients that negotiate EGFX without AVC (`AVC_DISABLED`: the Windows App on Android and
-//! iOS) can't decode H.264. For them [`VideoHub::codec`] reports [`VideoCodec::Raw`] and the
-//! host submits raw BGRA frames with [`VideoHub::submit_bgra`] instead. We diff them against
-//! the last frame the client received and send the changed 64×64 tiles with a hybrid codec,
-//! the same split Microsoft's RDP stack uses for mixed desktop content:
+//! iOS, and clients that confirm EGFX caps with an empty flag set) can't decode H.264. For
+//! them [`VideoHub::codec`] reports [`VideoCodec::Raw`] and the host submits raw BGRA frames
+//! with [`VideoHub::submit_bgra`] instead. We diff them against the last frame the client
+//! received and send only the changed 64×64 tiles, losslessly encoded with ClearCodec
+//! (MS-RDPEGFX 2.2.4.1) — the configuration verified working on real Windows App and mstsc
+//! clients.
 //!
-//! - Text, UI chrome and flat art compress well losslessly with ClearCodec (MS-RDPEGFX
-//!   2.2.4.1), so those tiles stay pixel-exact.
-//! - Photographic or high-motion tiles that ClearCodec cannot compress go out as RemoteFX
-//!   Progressive `TILE_SIMPLE` tiles (MS-RDPEGFX 2.2.4.2, 64×64 DWT + RLGR1) at a quality
-//!   tier chosen from the session's congestion signals. That keeps the picture visually
-//!   lossless while cutting those tiles from ~16 KiB each to a few KiB.
-//!
-//! Both kinds travel in one EGFX `StartFrame`/`EndFrame` (IronRDP's `send_mixed_frame`), so
-//! the raw path has a bandwidth ceiling and adapts to slow links. ClearCodec remains the
-//! lossless fallback for tiles that are too small to use the progressive encoder.
+//! A RemoteFX Progressive hybrid (busy tiles as `TILE_SIMPLE`, MS-RDPEGFX 2.2.4.2) exists in
+//! this module and is covered by unit tests, but is disabled by default: shipped builds must
+//! use the proven ClearCodec-only path. Set `CLAWTANK_RAW_PROGRESSIVE=1` to experiment with
+//! the hybrid; do not enable it in production until its byte stream has been byte-verified
+//! against a reference implementation on real clients.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -87,14 +84,14 @@ const MIN_PROGRESSIVE_AREA: usize = 1024;
 /// and stay lossless.
 const CLEAR_TILE_LIMIT: usize = 3_072;
 
-/// RemoteFX Progressive is used by default for large photo/motion tiles (the hybrid path).
-/// Setting `CLAWTANK_RAW_PROGRESSIVE=0` in the environment forces the pre-hybrid behaviour
-/// (ClearCodec only) — an escape hatch if a client's Progressive decoder misbehaves.
+/// The RemoteFX Progressive hybrid is experimental and disabled by default; production
+/// builds serve the proven ClearCodec-only path. Set `CLAWTANK_RAW_PROGRESSIVE=1` to turn it
+/// on for a session.
 fn progressive_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("CLAWTANK_RAW_PROGRESSIVE").map(|v| v != "0").unwrap_or(true)
+        std::env::var("CLAWTANK_RAW_PROGRESSIVE").map(|v| v == "1").unwrap_or(false)
     })
 }
 /// RLGR1 scratch space per component. A worst-case 4096-coefficient component needs well
@@ -982,14 +979,11 @@ impl VideoSession {
                     right: (tx + tw) as u16,
                     bottom: (ty + th) as u16,
                 };
-                // IronRDP's ClearCodec encoder enables its glyph cache for tiles of at most
-                // 1024 pixels. For those (window edges) use a throwaway encoder so the tile
-                // is self-contained and a dropped frame can never desync the cache.
-                let bitmap_data = if area <= MIN_PROGRESSIVE_AREA {
-                    ClearCodecEncoder::new().encode(&tile_buf, tw16, th16)
-                } else {
-                    inner.clear.encode(&tile_buf, tw16, th16)
-                };
+                // One persistent encoder for every tile, like the proven production path:
+                // its output references the client-side ClearCodec cache state, and mixing
+                // encoders (a throwaway per small tile) desynced that state on real clients
+                // and rendered black surfaces.
+                let bitmap_data = inner.clear.encode(&tile_buf, tw16, th16);
                 if progressive_enabled()
                     && area > MIN_PROGRESSIVE_AREA
                     && bitmap_data.len() > CLEAR_TILE_LIMIT
