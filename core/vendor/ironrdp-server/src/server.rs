@@ -20,6 +20,7 @@ use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, CapabilitySet, CmdFlags, CodecProperty, GeneralExtraFlags};
 pub use ironrdp_pdu::rdp::client_info::Credentials;
+use tracing::info;
 use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::x224::X224;
@@ -1102,6 +1103,35 @@ impl RdpServer {
             }
 
             Action::X224 => {
+                // Slow-path PDUs on the I/O channel may carry a Basic Security Header for
+                // transports/features this server doesn't implement (multitransport
+                // request/response, heartbeat). Recognize them and skip gracefully:
+                // aborting here would kill sessions whenever the client decides the
+                // network is degraded and asks for a UDP tunnel.
+                // Multitransport request/response and heartbeat PDUs arrive as a Basic
+                // Security Header (flags u16 LE, flags_hi u16 = 0) + body on the I/O
+                // channel — not as MCS SendData. This server doesn't implement the UDP
+                // tunnel; recognize them by the header (flags_hi == 0 discriminates them
+                // from MCS SendData, whose channel id high byte is always nonzero) and
+                // skip gracefully instead of aborting the session.
+                if bytes.len() >= 4 {
+                    let flags = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    let flags_hi = u16::from_le_bytes([bytes[2], bytes[3]]);
+                    // BasicSecurityHeaderFlags 常量值（MS-RDPBCGR 2.2.8.1.1.1.1）
+                    const TRANSPORT_REQ: u16 = 0x0002;
+                    const TRANSPORT_RSP: u16 = 0x0004;
+                    const HEARTBEAT: u16 = 0x4000;
+                    if flags_hi == 0
+                        && flags & (TRANSPORT_REQ | TRANSPORT_RSP | HEARTBEAT) != 0
+                    {
+                        info!(
+                            flags,
+                            "Skipping unsupported security-flagged slow-path PDU (multitransport/heartbeat)"
+                        );
+                        return Ok(RunState::Continue);
+                    }
+                }
+
                 if self
                     .handle_x224(writer, io_channel_id, user_channel_id, message_channel_id, &bytes)
                     .await

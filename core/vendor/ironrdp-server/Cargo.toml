@@ -78,6 +78,10 @@ version = "0.1"
 [dependencies.bytes]
 version = "1"
 
+[dependencies.openssl]
+version = "0.10"
+features = ["vendored"]
+
 [dependencies.ironrdp-acceptor]
 version = "0.10"
 
