@@ -1,7 +1,8 @@
 //! End-to-end test for clients without H.264 (the Windows App on Android/iOS advertises EGFX
 //! with `AVC_DISABLED`). The server must keep the flag in the confirmed capabilities, never
-//! send AVC420, report `VideoCodec::Raw`, and deliver raw frames as ClearCodec tiles that
-//! decode back to the submitted pixels, sending only changed tiles afterwards.
+//! send AVC420, report `VideoCodec::Raw`, and deliver raw frames as a hybrid of lossless
+//! ClearCodec tiles (flat UI/text areas) and RemoteFX Progressive `TILE_SIMPLE` tiles (busy
+//! areas) that reconstruct the submitted picture, sending only changed tiles afterwards.
 
 #[path = "support/client.rs"]
 mod client;
@@ -167,16 +168,23 @@ async fn avc_disabled_client_gets_clearcodec_frames() {
         Some((W.into(), H.into()))
     );
 
-    // Rebuild the picture from the tiles and compare with the last submitted frame.
+    // Rebuild the picture from both tile codecs and compare with the last submitted frame.
     let tiles = recorder.clear_tiles.lock().unwrap().clone();
-    let full_tiles = 10 * 6; // 640 = 10×64; 400 = 5×64 + 80 merged into the last row
+    let progressive = recorder.progressive_tiles.lock().unwrap().clone();
+    let (cols, rows) = (W as usize / 64, (H as usize).div_ceil(64)); // 10×7
+    let mut surface = vec![0u8; W as usize * H as usize * 4];
+
+    // Lossless ClearCodec tiles: the flat left block (3 columns × 6 rows) and the 16-pixel
+    // bottom strip (area ≤ 1024, so it always stays on ClearCodec). The second frame changes
+    // only the busy marker tile, so no ClearCodec tile is re-sent.
+    let flat_tiles = 3 * 6;
+    let strip_tiles = cols;
     assert_eq!(
         tiles.len(),
-        full_tiles + 1,
-        "full frame, then only the changed tile"
+        flat_tiles + strip_tiles,
+        "first frame sends flat + strip tiles as ClearCodec; the change is progressive"
     );
     let mut decoder = ClearCodecDecoder::new();
-    let mut surface = vec![0u8; W as usize * H as usize * 4];
     for (i, (rect, data)) in tiles.iter().enumerate() {
         assert_eq!(
             usize::from(data[1]),
@@ -184,10 +192,6 @@ async fn avc_disabled_client_gets_clearcodec_frames() {
             "ClearCodec seqNumber continuity"
         );
         let (tw, th) = (rect.right - rect.left, rect.bottom - rect.top);
-        assert!(
-            u32::from(tw) * u32::from(th) > 1024,
-            "glyph cache stays unused"
-        );
         let pixels = decoder
             .decode(data, tw, th)
             .expect("valid ClearCodec stream");
@@ -198,18 +202,89 @@ async fn avc_disabled_client_gets_clearcodec_frames() {
                 .copy_from_slice(&pixels[src..src + usize::from(tw) * 4]);
         }
     }
-    let last = &tiles[full_tiles].0;
+    for (i, (rect, _)) in tiles.iter().enumerate() {
+        let (tx, ty) = (usize::from(rect.left) / 64, usize::from(rect.top) / 64);
+        if i < flat_tiles {
+            assert!(tx < 3 && ty < 6, "flat tile ({tx}, {ty}) stays ClearCodec");
+        } else {
+            assert_eq!(ty, 6, "bottom strip tile stays ClearCodec");
+        }
+    }
+
+    // RemoteFX Progressive: the remaining busy 64×64 cells of the first frame go out as one
+    // stream, then the changed marker cell as a second stream.
+    assert_eq!(progressive.len(), 2, "busy cells + changed cell");
+    let mut progressive_tiles = 0usize;
+    for (ctx, stream) in &progressive {
+        assert_eq!(*ctx, 0, "progressive codec context id");
+        let decoded = client::decode_progressive_spec(stream)
+            .expect("valid MS-RDPEGFX RemoteFX Progressive stream");
+        for (x_idx, y_idx, pixels) in decoded {
+            let x0 = usize::from(x_idx) * 64;
+            let y0 = usize::from(y_idx) * 64;
+            let tw = (W as usize - x0).min(64);
+            let th = (H as usize - y0).min(64);
+            assert!(x_idx < cols as u16 && y_idx < rows as u16);
+            for row in 0..th {
+                for col in 0..tw {
+                    let src = (row * 64 + col) * 4;
+                    let dst = ((y0 + row) * W as usize + x0 + col) * 4;
+                    // Decoder yields RGBA; the surface/test frame are BGRA.
+                    surface[dst] = pixels[src + 2];
+                    surface[dst + 1] = pixels[src + 1];
+                    surface[dst + 2] = pixels[src];
+                    surface[dst + 3] = 0xFF;
+                }
+            }
+            progressive_tiles += 1;
+        }
+    }
     assert_eq!(
-        (last.left, last.top, last.right, last.bottom),
-        (256, 192, 320, 256)
+        progressive_tiles,
+        7 * 6 + 1,
+        "42 busy cells on frame one (columns 3..=9, rows 0..=5) and the changed cell"
     );
+
+    // Flat regions and the bottom strip must be pixel-exact (lossless ClearCodec). Busy
+    // regions went through the highest RemoteFX Progressive tier; measure the error there.
+    let (mut max_err, mut sq_err, mut busy_px) = (0u32, 0f64, 0u64);
     for y in 0..H as usize {
         for x in 0..W as usize {
             let got = &surface[(y * W as usize + x) * 4..][..3];
             let want = &second[y * STRIDE + x * 4..][..3];
-            assert_eq!(got, want, "pixel ({x}, {y})");
+            let exact_region = x < 192 || y >= 384;
+            if exact_region {
+                assert_eq!(got, want, "pixel ({x}, {y}) must be lossless");
+            } else {
+                for c in 0..3 {
+                    let err = u32::from(got[c].abs_diff(want[c]));
+                    max_err = max_err.max(err);
+                    sq_err += f64::from(err * err);
+                }
+                busy_px += 1;
+            }
         }
     }
+    let mse = sq_err / (busy_px as f64 * 3.0);
+    let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(f64::EPSILON)).log10();
+    eprintln!("hybrid raw: max channel error {max_err}, PSNR {psnr:.2} dB");
+    assert!(
+        max_err <= u32::from(client::CODEC_TOLERANCE) * 3,
+        "progressive error {max_err} exceeds visual-lossless bound"
+    );
+    assert!(psnr >= 38.0, "PSNR {psnr:.2} dB below high-quality bound");
+
+    // Bandwidth: payload bytes for two frames (full + one changed tile) versus raw BGRA.
+    let raw_frame = W as usize * H as usize * 4;
+    let sent = video.stats().bytes_sent as usize;
+    eprintln!(
+        "hybrid raw: sent {sent} payload bytes for 2 frames (raw would be {})",
+        raw_frame * 2
+    );
+    assert!(
+        sent < raw_frame,
+        "hybrid encoding must beat one raw frame: sent {sent}, raw {raw_frame}"
+    );
 
     drop(session);
     server.stop();

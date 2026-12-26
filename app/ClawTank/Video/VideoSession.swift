@@ -6,9 +6,14 @@
 //
 // Clients without an H.264 decoder (the Windows App on Android/iOS negotiates EGFX with
 // AVC disabled) get the raw path instead: ScreenCapture → BGRA → core, which sends only the
-// changed tiles losslessly (ClearCodec). Raw frames go through a one-slot mailbox: only the
-// newest unsent frame is kept and retried until the core takes it, so a frame dropped under
-// backpressure can't leave the client showing stale content on a now-static screen.
+// changed tiles as a hybrid of lossless ClearCodec (text/flat UI) and RemoteFX Progressive
+// (photos/motion). Raw frames go through a one-slot mailbox: only the newest unsent frame is
+// kept and retried until the core takes it, so a frame dropped under backpressure can't leave
+// the client showing stale content on a now-static screen.
+//
+// H.264 sessions default to an automatic frame rate: 30 fps capture/encode for office and
+// static content (half the encode work and bitrate of 60 fps), switching to 60 fps while the
+// screen is in sustained motion and back to 30 fps after two quiet seconds.
 
 import CoreMedia
 import CoreVideo
@@ -42,7 +47,24 @@ final class VideoSession: @unchecked Sendable {
 
     let target: DisplayTarget
 
+    /// Capture/encode rate at session start (30 fps in automatic mode, or the fixed choice).
     let frameRate: Int
+    /// Highest rate the session may use (60 fps boost target in automatic mode).
+    let maxFrameRate: Int
+    /// Automatic frame rate: 30 fps for office/static content, 60 fps while the screen moves.
+    private let adaptiveFrameRate: Bool
+    /// Active capture/encode rate, guarded by `lock`.
+    private var currentFrameRate: Int
+    private var lastAdaptActiveMotionFrames = 0
+    private var quietSeconds = 0
+    /// Downsampled luma grid of the previous frame, used to tell real motion from a ticking
+    /// clock. Capture queue only.
+    private var motion = FrameMotion()
+    /// Captured frames whose luma changed noticeably since the previous frame, guarded by `lock`.
+    private var activeMotionFrames = 0
+    /// ABR ceilings for the 30 fps base and the 60 fps motion boost (set in `start`).
+    private var baseTarget = 0
+    private var boostTarget = 0
     let bitRateFactor: Double
     /// Raw BGRA instead of H.264 (decided by the core from the client's capabilities).
     let isRaw: Bool
@@ -57,13 +79,19 @@ final class VideoSession: @unchecked Sendable {
     /// Raw frames cost CPU and bandwidth per changed pixel; there's no point going faster.
     static let rawMaxFrameRate = 30
 
-    init(server: RdpServer, width: Int, height: Int, target: DisplayTarget, frameRate: Int = 60,
-         bitRateFactor: Double = 1, overlayEnabled: @escaping @Sendable () -> Bool) {
+    init(server: RdpServer, width: Int, height: Int, target: DisplayTarget, frameRate: Int = 30,
+         maxFrameRate: Int? = nil, bitRateFactor: Double = 1,
+         overlayEnabled: @escaping @Sendable () -> Bool) {
         self.server = server
         self.target = target
         let raw = server.videoCodec == .raw
         self.isRaw = raw
-        self.frameRate = raw ? min(frameRate, Self.rawMaxFrameRate) : frameRate
+        let base = raw ? min(frameRate, Self.rawMaxFrameRate) : frameRate
+        let ceiling = raw ? base : max(base, maxFrameRate ?? base)
+        self.frameRate = base
+        self.maxFrameRate = ceiling
+        self.adaptiveFrameRate = !raw && ceiling > base
+        self.currentFrameRate = base
         self.bitRateFactor = bitRateFactor
         self.contentWidth = width
         self.contentHeight = height
@@ -84,14 +112,60 @@ final class VideoSession: @unchecked Sendable {
         lock.withLock { overlayText = text }
     }
 
+    /// Active capture/encode frame rate (30 or 60 in automatic mode).
+    var activeFrameRate: Int { lock.withLock { currentFrameRate } }
+
     /// Feeds one second of network measurements; returns the bit rate in use and whether the
-    /// link looked congested.
+    /// link looked congested. Also drives the automatic 30↔60 fps switch: at least half of the
+    /// captured frames must show real pixel motion over the last second to raise the rate to
+    /// 60 fps (and the link must not be congested); two quiet seconds — or congestion while
+    /// boosted — bring it back to 30 fps. The ABR ceiling follows: the 60 fps target is the
+    /// encoder's 60 fps default for the session size, the 30 fps target half of that.
     func adapt(_ sample: AdaptiveBitrate.Sample) -> (bitRate: Int, congested: Bool)? {
-        let (changed, state) = lock.withLock { () -> (Int?, AdaptiveBitrate?) in
-            let changed = adaptive?.update(sample)
-            return (changed, adaptive)
+        let (changed, state, newRate, oldRate) = lock.withLock {
+            () -> (Int?, AdaptiveBitrate?, Int?, Int) in
+            var changed = adaptive?.update(sample)
+            let congested = adaptive?.congested ?? false
+            let old = currentFrameRate
+            var new: Int?
+            if adaptiveFrameRate {
+                let active = activeMotionFrames - lastAdaptActiveMotionFrames
+                lastAdaptActiveMotionFrames = activeMotionFrames
+                if currentFrameRate < maxFrameRate {
+                    let boostThreshold = max(15, frameRate / 2)
+                    if active >= boostThreshold, !congested {
+                        currentFrameRate = maxFrameRate
+                        quietSeconds = 0
+                        new = currentFrameRate
+                    }
+                } else if currentFrameRate > frameRate {
+                    if congested {
+                        currentFrameRate = frameRate
+                        quietSeconds = 0
+                        new = currentFrameRate
+                    } else if active <= max(4, frameRate / 5) {
+                        quietSeconds += 1
+                        if quietSeconds >= 2 {
+                            currentFrameRate = frameRate
+                            quietSeconds = 0
+                            new = currentFrameRate
+                        }
+                    } else {
+                        quietSeconds = 0
+                    }
+                }
+            }
+            if let new, let moved = adaptive?.setTarget(new == maxFrameRate ? boostTarget : baseTarget) {
+                changed = moved
+            }
+            return (changed, adaptive, new, old)
         }
         if let changed { encoder?.setBitRate(changed) }
+        if let newRate {
+            encoder?.setExpectedFrameRate(newRate)
+            lock.withLock { capture }?.setFrameRate(newRate)
+            log.info("Frame rate \(oldRate, privacy: .public) → \(newRate, privacy: .public) fps")
+        }
         return state.map { ($0.current, $0.congested) }
     }
 
@@ -101,11 +175,14 @@ final class VideoSession: @unchecked Sendable {
             return
         }
         let baseRate = H264Encoder.Settings.defaultBitRate(width: codedWidth, height: codedHeight, frameRate: frameRate)
+        let boostRate = H264Encoder.Settings.defaultBitRate(width: codedWidth, height: codedHeight, frameRate: maxFrameRate)
+        baseTarget = max(1_000_000, Int(Double(baseRate) * bitRateFactor))
+        boostTarget = max(baseTarget, Int(Double(boostRate) * bitRateFactor))
         let settings = H264Encoder.Settings(
             width: codedWidth, height: codedHeight, frameRate: frameRate,
-            averageBitRate: max(1_000_000, Int(Double(baseRate) * bitRateFactor)),
+            averageBitRate: baseTarget,
             lowLatencyRateControl: true)  // ADR-016: tighter p95 encode latency
-        lock.withLock { adaptive = AdaptiveBitrate(target: settings.averageBitRate) }
+        lock.withLock { adaptive = AdaptiveBitrate(target: baseTarget) }
         let encoder = try H264Encoder(settings: settings) { [weak self] frame in
             self?.deliver(frame)
         }
@@ -119,12 +196,15 @@ final class VideoSession: @unchecked Sendable {
             contentWidth: contentWidth, contentHeight: contentHeight,
             codedWidth: codedWidth, codedHeight: codedHeight, frameRate: frameRate,
             displaySize: target.bounds.size), displayID: target.displayID)
-        self.capture = capture
+        lock.withLock { self.capture = capture }
     }
 
     func stop() async {
+        let capture = lock.withLock { () -> ScreenCapture? in
+            defer { self.capture = nil }
+            return self.capture
+        }
         await capture?.stop()
-        capture = nil
         encoder?.flush()
         encoder = nil
         rawTimer?.cancel()
@@ -149,7 +229,7 @@ final class VideoSession: @unchecked Sendable {
             codedWidth: codedWidth, codedHeight: codedHeight, frameRate: frameRate,
             displaySize: target.bounds.size, pixelFormat: kCVPixelFormatType_32BGRA),
             displayID: target.displayID)
-        self.capture = capture
+        lock.withLock { self.capture = capture }
     }
 
     private func handleRaw(_ buffer: CVPixelBuffer) {
@@ -210,7 +290,11 @@ final class VideoSession: @unchecked Sendable {
 
     private func handle(_ buffer: CVPixelBuffer, _ time: CMTime) {
         guard let encoder else { return }
-        lock.withLock { counters.capturedFrames += 1 }
+        let moving = adaptiveFrameRate && motion.changed(buffer)
+        lock.withLock {
+            counters.capturedFrames += 1
+            if moving { activeMotionFrames += 1 }
+        }
         guard server.canAcceptVideo else {
             lock.withLock { counters.skippedFrames += 1 }
             return

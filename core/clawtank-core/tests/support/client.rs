@@ -23,7 +23,12 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type,
     GfxPdu,
 };
+use ironrdp_graphics::dwt;
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_graphics::progressive::decode_first_pass;
+use ironrdp_pdu::codecs::rfx::progressive::{
+    ComponentCodecQuant, ProgressiveBlock, ProgressiveTile, decode_progressive_stream,
+};
 use ironrdp_pdu::gcc::KeyboardType;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -115,6 +120,8 @@ pub struct EgfxRecorder {
     pub confirmed: Arc<Mutex<Option<CapabilitySet>>>,
     /// ClearCodec `WireToSurface1` payloads received (destination, bitmap stream).
     pub clear_tiles: Arc<Mutex<Vec<ClearTile>>>,
+    /// RemoteFX Progressive `WireToSurface2` payloads received (codec context id, stream).
+    pub progressive_tiles: Arc<Mutex<Vec<(u32, Vec<u8>)>>>,
 }
 
 impl EgfxRecorder {
@@ -164,6 +171,15 @@ impl GraphicsPipelineHandler for RecordingHandler {
         }
     }
 
+    fn on_wire_to_surface2(&mut self, pdu: &ironrdp_egfx::pdu::WireToSurface2Pdu) {
+        // RemoteFX Progressive: keep the raw stream so tests can decode it themselves.
+        self.0
+            .progressive_tiles
+            .lock()
+            .unwrap()
+            .push((pdu.codec_context_id, pdu.bitmap_data.clone()));
+    }
+
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
         *self.0.reset_size.lock().unwrap() = Some((width, height));
     }
@@ -190,6 +206,79 @@ impl H264Decoder for RecordingDecoder {
     }
 
     fn reset(&mut self) {}
+}
+
+/// YCbCr (11.5 fixed point, as decoded from RemoteFX Progressive) to 8-bit RGB, matching
+/// FreeRDP's `general_yCbCrToRGB_16s8u_P3AC4R` (ycbcr_constants[16] = 91916, 46819, 22527,
+/// 115992). Y is signed around -128, scaled by 32, so the 4096 offset and >> 21 cancel out.
+fn ycbcr_scaled_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
+    let yy = (i32::from(y) + 4096) << 16;
+    let cb = i32::from(cb);
+    let cr = i32::from(cr);
+    let r = (cr * 91_916 + yy) >> 21;
+    let g = (yy - cb * 22_527 - cr * 46_819) >> 21;
+    let b = (cb * 115_992 + yy) >> 21;
+    [
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+    ]
+}
+
+/// Decodes a RemoteFX Progressive stream the way MS-RDPEGFX clients do (FreeRDP/Windows):
+/// RLGR1, inverse quantization, inverse DWT, then the fixed-point YCbCr→RGB conversion.
+/// IronRDP's own `ProgressiveDecoder` skips the 11.5 fixed-point scaling, so tests use this
+/// reference decoder instead. Returns `(x_idx, y_idx, RGBA 64×64)` per `TILE_SIMPLE`.
+pub fn decode_progressive_spec(bitmap_data: &[u8]) -> anyhow::Result<Vec<(u16, u16, Vec<u8>)>> {
+    let blocks = decode_progressive_stream(bitmap_data)?;
+    let mut out = Vec::new();
+    for block in &blocks {
+        let ProgressiveBlock::Region(region) = block else {
+            continue;
+        };
+        for tile in &region.tiles {
+            let ProgressiveTile::Simple(tile) = tile else {
+                anyhow::bail!("only TILE_SIMPLE is expected from the hybrid encoder");
+            };
+            let quant_for = |idx: u8| -> anyhow::Result<&ComponentCodecQuant> {
+                region
+                    .quant_vals
+                    .get(usize::from(idx))
+                    .ok_or_else(|| anyhow::anyhow!("quant index {idx} out of range"))
+            };
+            let quants = [
+                quant_for(tile.quant_idx_y)?,
+                quant_for(tile.quant_idx_cb)?,
+                quant_for(tile.quant_idx_cr)?,
+            ];
+            let streams = [tile.y_data, tile.cb_data, tile.cr_data];
+            let lossless = ComponentCodecQuant::LOSSLESS;
+            let mut comps = [[0i16; 4096]; 3];
+            let mut sign = [0i8; 4096];
+            for c in 0..3 {
+                decode_first_pass(
+                    streams[c],
+                    quants[c],
+                    &lossless,
+                    false,
+                    &mut comps[c],
+                    &mut sign,
+                )?;
+                let mut temp = [0i16; 4096];
+                dwt::decode(&mut comps[c], &mut temp);
+            }
+            let mut pixels = vec![0u8; 64 * 64 * 4];
+            for i in 0..4096 {
+                let [r, g, b] = ycbcr_scaled_to_rgb(comps[0][i], comps[1][i], comps[2][i]);
+                pixels[i * 4] = r;
+                pixels[i * 4 + 1] = g;
+                pixels[i * 4 + 2] = b;
+                pixels[i * 4 + 3] = 0xFF;
+            }
+            out.push((tile.x_idx, tile.y_idx, pixels));
+        }
+    }
+    Ok(out)
 }
 
 /// Connects with TLS + NLA. Returns the negotiated session and the server certificate DER.

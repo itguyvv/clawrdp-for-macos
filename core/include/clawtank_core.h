@@ -323,6 +323,11 @@ typedef struct {
    * Smoothed send→ack time in microseconds (0 = no acks yet).
    */
   uint32_t ack_latency_us;
+  /**
+   * Hybrid raw path: RemoteFX Progressive quality tier (0 = highest fidelity, 3 = lowest;
+   * see `RAW_QUALITY_NAMES` in video.rs). Always 0 on the H.264 path.
+   */
+  uint8_t raw_tier;
 } CtVideoStats;
 
 #ifdef __cplusplus

@@ -465,7 +465,9 @@ async fn egfx_audio_demo(
 }
 
 /// Connects as an `AVC_DISABLED` client (like the Windows App on Android/iOS) and verifies the
-/// live server confirms `AVC_DISABLED`, sends ClearCodec tiles and never sends H.264.
+/// live server confirms `AVC_DISABLED`, sends the ClearCodec + RemoteFX Progressive hybrid
+/// stream (never H.264), and that every Progressive stream decodes with the MS-RDPEGFX spec
+/// decoder (RLGR1 + inverse DWT + fixed-point YCbCr→RGB).
 async fn mobile_demo(
     addr: std::net::SocketAddr,
     user: &str,
@@ -509,23 +511,46 @@ async fn mobile_demo(
     };
     let frames = recorder.frame_count();
     let tiles = recorder.clear_tiles.lock().unwrap().len();
+    let clear_bytes: usize = recorder
+        .clear_tiles
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, data)| data.len())
+        .sum();
+    let progressive = recorder.progressive_tiles.lock().unwrap().clone();
+    let mut progressive_tiles = 0usize;
+    let mut progressive_bytes = 0usize;
+    let mut progressive_bad = 0usize;
+    for (ctx, stream) in &progressive {
+        progressive_bytes += stream.len();
+        match client::decode_progressive_spec(stream) {
+            Ok(decoded) if *ctx == 0 => progressive_tiles += decoded.len(),
+            Ok(_) => progressive_bad += 1,
+            Err(_) => progressive_bad += 1,
+        }
+    }
     let avc_streams = recorder.bitstreams.lock().unwrap().len();
     let reset = *recorder.reset_size.lock().unwrap();
     println!("confirmed capabilities: {confirmed:?}");
     println!("AVC_DISABLED confirmed: {avc_disabled}");
     println!(
-        "frames: {frames}; ClearCodec tiles: {tiles}; AVC420 bitstreams: {avc_streams}; surface: {reset:?}"
+        "frames: {frames}; ClearCodec tiles: {tiles} ({clear_bytes} B); RemoteFX Progressive tiles: {progressive_tiles} in {} streams ({progressive_bytes} B, undecodable: {progressive_bad}); AVC420 bitstreams: {avc_streams}; surface: {reset:?}",
+        progressive.len()
     );
     if !avc_disabled {
         anyhow::bail!("server did not confirm AVC_DISABLED");
     }
-    if frames == 0 || tiles == 0 {
-        anyhow::bail!("no ClearCodec frames received");
+    if frames == 0 || (tiles == 0 && progressive_tiles == 0) {
+        anyhow::bail!("no ClearCodec/RemoteFX Progressive frames received");
     }
     if avc_streams != 0 {
         anyhow::bail!("server sent H.264 to an AVC_DISABLED client");
     }
-    println!("PASS: mobile client received ClearCodec raw frames");
+    if progressive_bad != 0 {
+        anyhow::bail!("{progressive_bad} RemoteFX Progressive stream(s) failed spec decoding");
+    }
+    println!("PASS: mobile client received ClearCodec + RemoteFX Progressive raw frames");
     Ok(())
 }
 

@@ -161,6 +161,16 @@ final class H264Encoder: @unchecked Sendable {
                              value: [bitsPerSecond * 3 / 16, 1] as CFArray)
     }
 
+    /// Tells VideoToolbox the expected capture rate when the adaptive frame rate switches
+    /// between 30 and 60 fps. Best-effort: the encoder keeps working if the property is refused.
+    func setExpectedFrameRate(_ frameRate: Int) {
+        let status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                                          value: NSNumber(value: frameRate))
+        if status != noErr {
+            log.notice("Encoder ignored ExpectedFrameRate=\(frameRate): \(status)")
+        }
+    }
+
     /// Blocks until all submitted frames have been emitted.
     func flush() {
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)

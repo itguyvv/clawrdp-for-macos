@@ -70,9 +70,10 @@ private struct DisplaySettings: View {
             Picker("Display", selection: $settings.displayMode) {
                 ForEach(DisplayMode.allCases) { Text($0.title).tag($0) }
             }
-            Picker("Maximum frame rate", selection: $settings.maxFrameRate) {
-                Text("60 fps").tag(60)
-                Text("30 fps").tag(30)
+            Picker("Frame rate", selection: $settings.maxFrameRate) {
+                Text("Automatic (30–60 fps)").tag(0)
+                Text("Always 60 fps").tag(60)
+                Text("Always 30 fps").tag(30)
             }
             Picker("Quality", selection: $settings.quality) {
                 ForEach(QualityPreset.allCases) { Text($0.title).tag($0) }

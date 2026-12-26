@@ -42,6 +42,9 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private let onFrame: @Sendable (CVPixelBuffer, CMTime) -> Void
     private let onStop: @Sendable (Error?) -> Void
     private var stream: SCStream?
+    /// Current configuration; `setFrameRate` updates it on `queue` and pushes a new
+    /// `SCStreamConfiguration` so capture only produces frames at the active rate.
+    private var configuration: Configuration?
     private let log = Logger(subsystem: "dev.clawtank.ClawTank", category: "capture")
 
     init(onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void,
@@ -84,9 +87,28 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: Self.streamConfiguration(config), delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        self.configuration = config
         try await stream.startCapture()
         self.stream = stream
         log.info("Capturing display \(display.displayID) → \(config.codedWidth)x\(config.codedHeight)")
+    }
+
+    /// Switches capture between 30 and 60 fps (adaptive frame rate). Runs on the capture queue;
+    /// the stream keeps delivering frames at the old rate until ScreenCaptureKit applies it.
+    func setFrameRate(_ frameRate: Int) {
+        queue.async { [weak self] in
+            guard let self, var config = self.configuration, config.frameRate != frameRate,
+                  let stream = self.stream else { return }
+            config.frameRate = frameRate
+            self.configuration = config
+            stream.updateConfiguration(Self.streamConfiguration(config)) { [weak self] error in
+                if let error {
+                    self?.log.notice("updateConfiguration(\(frameRate) fps): \(error.localizedDescription, privacy: .public)")
+                } else {
+                    self?.log.info("Capture frame rate → \(frameRate) fps")
+                }
+            }
+        }
     }
 
     func stop() async {

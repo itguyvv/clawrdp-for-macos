@@ -66,6 +66,7 @@ final class ServerController: ObservableObject {
     private let displays = DisplayService()
     private var statsTimer: Timer?
     private var lastCounters = VideoSession.Counters()
+    private var lastCoreDropped: UInt64 = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -329,6 +330,7 @@ extension ServerController {
         }
         let mode = settings.displayMode
         let frameRate = settings.frameRate
+        let maxFrameRate = settings.frameRateCeiling
         let bitRateFactor = settings.quality.bitRateFactor
         enqueueVideo { [self] in
             await stopCurrentVideo()
@@ -345,14 +347,16 @@ extension ServerController {
             media?.displayPrepared(displayID: target.displayID)
             let flag = overlayFlag
             let video = VideoSession(server: server, width: width, height: height, target: target,
-                                     frameRate: frameRate, bitRateFactor: bitRateFactor) { flag.get() }
+                                     frameRate: frameRate, maxFrameRate: maxFrameRate,
+                                     bitRateFactor: bitRateFactor) { flag.get() }
             self.video = video
             lastCounters = .init()
+            lastCoreDropped = server.videoStats.frames_dropped
             do {
                 try await video.start()
                 displayDescription = "\(target.isVirtual ? "Virtual" : "Physical") display \(width)×\(height)"
                 session?.resolution = "\(width)×\(height)"
-                log.info("Video \(width)x\(height)@\(frameRate) on \(target.displayID) virtual=\(target.isVirtual)")
+                log.info("Video \(width)x\(height)@\(video.frameRate)-\(video.maxFrameRate) on \(target.displayID) virtual=\(target.isVirtual)")
             } catch {
                 log.error("Video start failed: \(error.localizedDescription, privacy: .public)")
                 if self.video === video { self.video = nil }
@@ -406,12 +410,19 @@ extension ServerController {
                                          encodeMs: encoded > 0 ? encodeTime * 1000 / Double(encoded) : 0,
                                          skipped: skipped)
         if let core = server?.videoStats {
-            let sample = AdaptiveBitrate.Sample(skippedFrames: skipped, framesInFlight: Int(core.frames_in_flight),
+            // Frames the core refused (e.g. waiting for a keyframe) are drops too.
+            let coreDropped = Int(core.frames_dropped &- lastCoreDropped)
+            lastCoreDropped = core.frames_dropped
+            let sample = AdaptiveBitrate.Sample(skippedFrames: skipped + coreDropped,
+                                                framesInFlight: Int(core.frames_in_flight),
                                                 ackLatencyMs: Double(core.ack_latency_us) / 1000,
                                                 framesSent: encoded)
             if let (rate, congested) = video.adapt(sample) {
                 text += String(format: " · rtt %.0f ms · target %.1f Mbit/s%@", sample.ackLatencyMs,
                                Double(rate) / 1_000_000, congested ? " (congested)" : "")
+            }
+            if video.activeFrameRate != video.frameRate {
+                text += " · \(video.activeFrameRate) fps"
             }
         }
         videoStatus = text

@@ -10,11 +10,11 @@ final class AdaptiveBitrateTests: XCTestCase {
     func testBacksOffOnCongestionAndRecoversSlowly() {
         var rate = AdaptiveBitrate(target: 20_000_000)
         XCTAssertNil(rate.update(sample()), "healthy at target: no change")
-        XCTAssertEqual(rate.update(sample(skipped: 10)), 14_000_000, "×0.7 on skipped frames")
-        XCTAssertEqual(rate.update(sample(inFlight: 12)), 9_800_000, "×0.7 on a deep ack backlog")
+        XCTAssertEqual(rate.update(sample(skipped: 1)), 14_000_000, "×0.7 on any dropped frame")
+        XCTAssertEqual(rate.update(sample(skipped: 10)), 7_000_000, "×0.5 on heavy loss")
+        XCTAssertEqual(rate.update(sample(inFlight: 12)), 3_500_000, "×0.5 on a deep ack backlog")
         XCTAssertNil(rate.update(sample()))
-        XCTAssertNil(rate.update(sample()))
-        XCTAssertEqual(rate.update(sample()), 11_270_000, "×1.15 after 3 healthy seconds")
+        XCTAssertEqual(rate.update(sample()), 4_025_000, "×1.15 after 2 healthy seconds")
     }
 
     func testLatencyIsJudgedAgainstTheBestSeen() {
@@ -23,6 +23,21 @@ final class AdaptiveBitrateTests: XCTestCase {
         XCTAssertNil(rate.update(sample(latency: 60)), "under 3× best and under 80 ms floor")
         XCTAssertNotNil(rate.update(sample(latency: 200)), "5× best: congested")
         XCTAssertTrue(rate.congested)
+    }
+
+    func testTargetFollowsFrameRateBoost() {
+        var rate = AdaptiveBitrate(target: 10_000_000)
+        XCTAssertEqual(rate.setTarget(20_000_000), 20_000_000, "boost raises target and rate at once")
+        XCTAssertEqual(rate.target, 20_000_000)
+        XCTAssertEqual(rate.update(sample(skipped: 4)), 10_000_000, "×0.5 severe at the boosted target")
+        XCTAssertNil(rate.setTarget(10_000_000), "lowering target clamps the current rate")
+        XCTAssertEqual(rate.current, 10_000_000)
+        _ = rate.update(sample(skipped: 4))
+        XCTAssertEqual(rate.current, 5_000_000)
+        XCTAssertNil(rate.setTarget(10_000_000), "lowering never lifts a congestion-reduced rate")
+        XCTAssertEqual(rate.current, 5_000_000)
+        XCTAssertEqual(rate.setTarget(20_000_000), 20_000_000)
+        XCTAssertNil(rate.setTarget(20_000_000), "unchanged target: no change")
     }
 
     func testFloorAndCeiling() {

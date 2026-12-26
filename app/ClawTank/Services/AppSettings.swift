@@ -63,7 +63,8 @@ final class AppSettings: ObservableObject {
         self.defaults = defaults
         displayMode = DisplayMode(rawValue: defaults.string(forKey: "displayMode") ?? "") ?? .automatic
         let savedFrameRate = defaults.integer(forKey: "maxFrameRate")
-        maxFrameRate = [30, 60].contains(savedFrameRate) ? savedFrameRate : 60
+        // 0 = automatic (30 fps base, 60 fps while there is motion), 30 / 60 = fixed.
+        maxFrameRate = [0, 30, 60].contains(savedFrameRate) ? savedFrameRate : 0
         quality = QualityPreset(rawValue: defaults.string(forKey: "quality") ?? "") ?? .balanced
         swapControlCommand = defaults.bool(forKey: "swapControlCommand")
         showsStatsOverlay = defaults.bool(forKey: "showsStatsOverlay")
@@ -81,8 +82,15 @@ final class AppSettings: ObservableObject {
         agentPort = (1024...65535).contains(savedAgentPort) ? savedAgentPort : 3390
     }
 
-    /// Effective frame rate for capture/encode.
-    var frameRate: Int { min(maxFrameRate, quality.frameRateCap) }
+    /// Frame rate for capture/encode at session start. In automatic mode this is the 30 fps
+    /// office/static base; [`frameRateCeiling`] is the motion boost target.
+    var frameRate: Int { min(maxFrameRate == 0 ? 30 : maxFrameRate, quality.frameRateCap) }
+
+    /// Highest frame rate the session may use (the boost target in automatic mode).
+    var frameRateCeiling: Int { min(maxFrameRate == 0 ? 60 : maxFrameRate, quality.frameRateCap) }
+
+    /// Automatic mode: start at 30 fps and switch to 60 fps while the screen is in motion.
+    var adaptiveFrameRate: Bool { maxFrameRate == 0 && frameRateCeiling > frameRate }
 
     private func save(_ value: Any, _ key: String) {
         defaults.set(value, forKey: key)
@@ -91,7 +99,8 @@ final class AppSettings: ObservableObject {
     /// Settings for the diagnostics bundle (no secrets are stored here, but keep it explicit).
     var diagnosticsSummary: [String: String] {
         [
-            "displayMode": displayMode.rawValue, "maxFrameRate": "\(maxFrameRate)", "quality": quality.rawValue,
+            "displayMode": displayMode.rawValue,
+            "maxFrameRate": maxFrameRate == 0 ? "auto(30-60)" : "\(maxFrameRate)", "quality": quality.rawValue,
             "swapControlCommand": "\(swapControlCommand)", "showsStatsOverlay": "\(showsStatsOverlay)",
             "keepAwake": "\(keepAwake)", "port": "\(port)", "lanOnly": "\(lanOnly)",
             "allowlist": allowlist.isEmpty ? "(none)" : allowlist,

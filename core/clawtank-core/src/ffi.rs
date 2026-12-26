@@ -124,6 +124,9 @@ pub struct CtVideoStats {
     pub frames_in_flight: u32,
     /// Smoothed send→ack time in microseconds (0 = no acks yet).
     pub ack_latency_us: u32,
+    /// Hybrid raw path: RemoteFX Progressive quality tier (0 = highest fidelity, 3 = lowest;
+    /// see `RAW_QUALITY_NAMES` in video.rs). Always 0 on the H.264 path.
+    pub raw_tier: u8,
 }
 
 /// Log severity for [`CtLogCallback`].
@@ -1043,6 +1046,7 @@ pub unsafe extern "C" fn ct_server_video_stats(server: *const CtServer) -> CtVid
         frames_acked: s.frames_acked,
         frames_in_flight: s.frames_in_flight,
         ack_latency_us: s.ack_latency_us,
+        raw_tier: s.raw_tier,
     }
 }
 

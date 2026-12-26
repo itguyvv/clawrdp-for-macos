@@ -58,9 +58,17 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(settings.port, 3389)
         XCTAssertTrue(settings.lanOnly)
         XCTAssertTrue(settings.keepAwake)
-        XCTAssertEqual(settings.frameRate, 60)
+        XCTAssertEqual(settings.frameRate, 30, "automatic mode starts at 30 fps")
+        XCTAssertEqual(settings.frameRateCeiling, 60, "and may boost to 60 fps on motion")
+        XCTAssertTrue(settings.adaptiveFrameRate)
+        settings.maxFrameRate = 60
+        XCTAssertEqual(settings.frameRate, 60, "fixed 60 fps disables the automatic boost")
+        XCTAssertFalse(settings.adaptiveFrameRate)
+        settings.maxFrameRate = 0
         settings.quality = .lowBandwidth
         XCTAssertEqual(settings.frameRate, 30, "low bandwidth caps the frame rate")
+        XCTAssertEqual(settings.frameRateCeiling, 30, "low bandwidth disables the 60 fps boost")
+        XCTAssertFalse(settings.adaptiveFrameRate)
         settings.port = 3390
         settings.allowlist = "192.168.1.0/24"
         let reloaded = AppSettings(defaults: defaults)

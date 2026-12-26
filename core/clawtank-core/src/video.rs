@@ -14,18 +14,37 @@
 //!
 //! Clients that negotiate EGFX without AVC (`AVC_DISABLED`: the Windows App on Android and
 //! iOS) can't decode H.264. For them [`VideoHub::codec`] reports [`VideoCodec::Raw`] and the
-//! host submits raw BGRA frames with [`VideoHub::submit_bgra`] instead: we diff them against
-//! the last frame the client received and send the changed tiles losslessly with ClearCodec
-//! (MS-RDPEGFX 2.2.4.1), which every EGFX client must support.
+//! host submits raw BGRA frames with [`VideoHub::submit_bgra`] instead. We diff them against
+//! the last frame the client received and send the changed 64×64 tiles with a hybrid codec,
+//! the same split Microsoft's RDP stack uses for mixed desktop content:
+//!
+//! - Text, UI chrome and flat art compress well losslessly with ClearCodec (MS-RDPEGFX
+//!   2.2.4.1), so those tiles stay pixel-exact.
+//! - Photographic or high-motion tiles that ClearCodec cannot compress go out as RemoteFX
+//!   Progressive `TILE_SIMPLE` tiles (MS-RDPEGFX 2.2.4.2, 64×64 DWT + RLGR1) at a quality
+//!   tier chosen from the session's congestion signals. That keeps the picture visually
+//!   lossless while cutting those tiles from ~16 KiB each to a few KiB.
+//!
+//! Both kinds travel in one EGFX `StartFrame`/`EndFrame` (IronRDP's `send_mixed_frame`), so
+//! the raw path has a bandwidth ceiling and adapts to slow links. ClearCodec remains the
+//! lossless fallback for tiles that are too small to use the progressive encoder.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironrdp_egfx::pdu::Avc420Region;
 use ironrdp_egfx::server::{GraphicsPipelineServer, MixedTilePayload};
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
+use ironrdp_graphics::{dwt, subband_reconstruction};
+use ironrdp_graphics::progressive::{COEFFICIENTS_PER_COMPONENT, rgba_to_ycbcr};
+use ironrdp_pdu::codecs::rfx::RfxRectangle;
+use ironrdp_pdu::codecs::rfx::progressive::{
+    ComponentCodecQuant, ProgressiveBlock, ProgressiveContextPdu, ProgressiveFrameBeginPdu,
+    ProgressiveFrameEndPdu, ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile, TileSimple,
+    encode_progressive_stream,
+};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{EgfxServerMessage, GfxServerHandle, ServerEvent};
@@ -56,28 +75,106 @@ pub enum VideoCodec {
     Raw,
 }
 
-/// Tile edge for the raw path. Remainders narrower than [`MIN_TILE`] are merged into the
-/// previous tile so every tile has more than 1024 pixels: IronRDP's ClearCodec encoder only
-/// uses its glyph cache for tiles of at most 1024 pixels, and we keep it out of play (see
-/// `submit_bgra` on sequence numbers).
+/// Tile edge for the raw/hybrid path. The 64×64 grid is what RemoteFX Progressive requires;
+/// ClearCodec works on the same grid, and every full tile is > 1024 pixels so IronRDP's
+/// ClearCodec encoder never touches its glyph cache for them (see `submit_bgra`).
 const TILE: usize = 64;
-const MIN_TILE: usize = 33;
+/// Tiles at or below this many pixels use ClearCodec only: the encoder would use its
+/// glyph cache for them, which is state the client has to keep in sync with our encoder.
+const MIN_PROGRESSIVE_AREA: usize = 1024;
+/// ClearCodec bitmap streams larger than this are photographic/high-motion tiles that
+/// RemoteFX Progressive encodes much more cheaply. Text and UI tiles compress far below it
+/// and stay lossless.
+const CLEAR_TILE_LIMIT: usize = 3_072;
+/// RLGR1 scratch space per component. A worst-case 4096-coefficient component needs well
+/// under 48 KiB; our RLGR1 writer reports overflow instead of panicking anyway.
+const RLGR_SCRATCH: usize = 48 * 1024;
+/// EGFX codec context id for RemoteFX Progressive (0, matching the CONTEXT block's ctxId).
+const PROGRESSIVE_CONTEXT: u32 = 0;
 
-/// Splits `0..len` into `(start, size)` spans of about [`TILE`].
-fn tile_spans(len: usize) -> Vec<(usize, usize)> {
-    let mut spans = Vec::with_capacity(len / TILE + 1);
-    let mut start = 0;
-    while start < len {
-        let remaining = len - start;
-        let size = if remaining < TILE + MIN_TILE {
-            remaining
-        } else {
-            TILE
-        };
-        spans.push((start, size));
-        start += size;
+/// RemoteFX Progressive base quantization tables for the hybrid path, from highest fidelity
+/// (tier 0) to lowest. Each nibble is a quantization exponent; after the color conversion's
+/// fixed-point scaling (see `ProgressiveScratch::encode_tile`) a subband is right-shifted by
+/// `q - 1` bits. Every value stays in 6..=15: RDP clients (FreeRDP checks this explicitly)
+/// reject base quantization outside that range.
+///
+/// Tier 0 keeps every band at the finest legal value (6), so even full-amplitude
+/// high-frequency detail stays close to the source. Tier 1 is the default table Microsoft's
+/// RDP server and FreeRDP use for RemoteFX; the congestion tiers trade detail for bytes.
+const RAW_QUALITY_TIERS: [ComponentCodecQuant; 4] = [
+    // LL3, HL3, LH3, HH3, HL2, LH2, HH2, HL1, LH1, HH1
+    ComponentCodecQuant { ll3: 6, hl3: 6, lh3: 6, hh3: 6, hl2: 6, lh2: 6, hh2: 6, hl1: 6, lh1: 6, hh1: 6 },
+    ComponentCodecQuant { ll3: 6, hl3: 6, lh3: 6, hh3: 6, hl2: 7, lh2: 7, hh2: 8, hl1: 8, lh1: 8, hh1: 9 },
+    ComponentCodecQuant { ll3: 7, hl3: 7, lh3: 7, hh3: 7, hl2: 8, lh2: 8, hh2: 9, hl1: 9, lh1: 9, hh1: 10 },
+    ComponentCodecQuant { ll3: 8, hl3: 8, lh3: 8, hh3: 8, hl2: 9, lh2: 9, hh2: 10, hl1: 10, lh1: 10, hh1: 11 },
+];
+
+/// Human-readable quality tier names for logs and the host's stats readout.
+pub const RAW_QUALITY_NAMES: [&str; 4] = ["ultra", "high", "medium", "low"];
+
+/// Congestion-driven quality tier for the hybrid raw path, shaped like `AdaptiveBitrate` on
+/// the host: back off quickly (one tier per congested second), recover one tier after five
+/// healthy seconds. Congestion is inferred from frames dropped for backpressure, frames in
+/// flight, and ack latency relative to the best latency seen this session (so a slow but
+/// steady link is not mistaken for a congested one).
+#[derive(Debug)]
+struct RawQuality {
+    tier: usize,
+    best_ack_us: u32,
+    healthy_since: Option<Instant>,
+    dropped_at_eval: u64,
+    evaluated_at: Option<Instant>,
+}
+
+impl RawQuality {
+    const MAX_TIER: usize = RAW_QUALITY_TIERS.len() - 1;
+    const EVAL_INTERVAL: Duration = Duration::from_secs(1);
+    const RECOVER_AFTER: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        Self {
+            tier: 0,
+            best_ack_us: 0,
+            healthy_since: None,
+            dropped_at_eval: 0,
+            evaluated_at: None,
+        }
     }
-    spans
+
+    /// Feeds the session's current counters; returns the new tier if it changed.
+    fn update(&mut self, now: Instant, in_flight: u32, ack_latency_us: u32, dropped: u64) -> Option<usize> {
+        if ack_latency_us > 0 && (self.best_ack_us == 0 || ack_latency_us < self.best_ack_us) {
+            self.best_ack_us = ack_latency_us;
+        }
+        let Some(last) = self.evaluated_at else {
+            self.evaluated_at = Some(now);
+            self.dropped_at_eval = dropped;
+            return None;
+        };
+        if now.saturating_duration_since(last) < Self::EVAL_INTERVAL {
+            return None;
+        }
+        self.evaluated_at = Some(now);
+        let new_drops = dropped.saturating_sub(self.dropped_at_eval);
+        self.dropped_at_eval = dropped;
+        let latency_limit = self.best_ack_us.saturating_mul(3).max(250_000);
+        let congested = new_drops > 0 || in_flight > 4 || ack_latency_us > latency_limit;
+        let previous = self.tier;
+        if congested {
+            self.tier = (self.tier + 1).min(Self::MAX_TIER);
+            self.healthy_since = None;
+        } else if self.tier > 0 {
+            match self.healthy_since {
+                None => self.healthy_since = Some(now),
+                Some(since) if now.saturating_duration_since(since) >= Self::RECOVER_AFTER => {
+                    self.tier -= 1;
+                    self.healthy_since = Some(now);
+                }
+                Some(_) => {}
+            }
+        }
+        (self.tier != previous).then_some(self.tier)
+    }
 }
 
 /// Counters for the stats readout. All monotonic within a session.
@@ -91,6 +188,336 @@ pub struct VideoStats {
     /// Smoothed time from sending a frame to the client acknowledging it (decode included),
     /// in microseconds; 0 until the first ack. The main congestion signal for adaptive bitrate.
     pub ack_latency_us: u32,
+    /// Raw/hybrid path: current RemoteFX Progressive quality tier (index into
+    /// [`RAW_QUALITY_NAMES`]); 0 (ultra) on the H.264 path and before any congestion.
+    pub raw_tier: u8,
+}
+
+// ---------------------------------------------------------------------------
+// RemoteFX Progressive first-pass encoder (DWT + base quantization + RLGR1)
+// ---------------------------------------------------------------------------
+//
+// IronRDP 0.9.0 ships the DWT, the coefficient layout and the RLGR1 *decoder*, but its
+// `encode_first_pass` routes through an RLGR1 encoder that desynchronises from the
+// decoder after the first zero coefficient in Golomb-Rice mode: it adapts `kp` with
+// UP_GR (4) where MS-RDPRFX and every decoder (FreeRDP's `rlgr_decode`, IronRDP's own
+// `rlgr::decode`) use UQ_GR (3) (fixed upstream in IronRDP master). Streams from it are
+// undecodable, so the hybrid path encodes the three components itself, mirroring
+// FreeRDP's `rfx_encode_component` / `progressive_encode_component`:
+
+const RLGR_KP_MAX: u32 = 80;
+const RLGR_LS_GR: u32 = 3;
+const RLGR_UP_GR: u32 = 4;
+const RLGR_DN_GR: u32 = 6;
+const RLGR_UQ_GR: u32 = 3;
+const RLGR_DQ_GR: u32 = 3;
+
+/// `(offset, count)` of each subband in the standard 64×64 DWT layout, in
+/// `ComponentCodecQuant::for_band` order: HL1, LH1, HH1, HL2, LH2, HH2, HL3, LH3, HH3, LL3.
+const PROGRESSIVE_BANDS: [(usize, usize); 10] = [
+    (0, 1024),
+    (1024, 1024),
+    (2048, 1024),
+    (3072, 256),
+    (3328, 256),
+    (3584, 256),
+    (3840, 64),
+    (3904, 64),
+    (3968, 64),
+    (4032, 64),
+];
+
+/// MSB-first bit writer into a fixed buffer. Once the buffer is full it keeps counting
+/// the bits that would be needed (so the caller can report failure without panicking).
+struct RlgrBitWriter<'a> {
+    buf: &'a mut [u8],
+    bit_len: usize,
+    overflow: bool,
+}
+
+impl<'a> RlgrBitWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        buf.fill(0);
+        Self {
+            buf,
+            bit_len: 0,
+            overflow: false,
+        }
+    }
+
+    fn put_bit(&mut self, bit: bool) {
+        if self.bit_len < self.buf.len() * 8 {
+            if bit {
+                self.buf[self.bit_len / 8] |= 1 << (7 - (self.bit_len % 8));
+            }
+        } else {
+            self.overflow = true;
+        }
+        self.bit_len += 1;
+    }
+
+    fn put_bits(&mut self, count: usize, value: u32) {
+        for shift in (0..count).rev() {
+            self.put_bit((value >> shift) & 1 != 0);
+        }
+    }
+
+    fn put_ones(&mut self, count: usize) {
+        for _ in 0..count {
+            self.put_bit(true);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.bit_len.div_ceil(8)
+    }
+}
+
+fn rlgr_code_gr(bits: &mut RlgrBitWriter<'_>, krp: &mut u32, value: u32) {
+    let kr = *krp >> RLGR_LS_GR;
+    let quotient = value >> kr;
+    bits.put_ones(quotient as usize);
+    bits.put_bit(false);
+    if kr != 0 {
+        bits.put_bits(kr as usize, value & ((1 << kr) - 1));
+    }
+    if quotient == 0 {
+        *krp = krp.saturating_sub(2);
+    } else if quotient > 1 {
+        *krp = (*krp + quotient).min(RLGR_KP_MAX);
+    }
+}
+
+/// RLGR1 entropy coding (MS-RDPRFX 2.2.3.1.7) of 4096 coefficients. Returns the encoded
+/// byte count, or `None` if `out` is too small.
+fn rlgr1_encode(input: &[i16], out: &mut [u8]) -> Option<usize> {
+    let mut k: u32 = 1;
+    let mut kp: u32 = k << RLGR_LS_GR;
+    let mut krp: u32 = 1 << RLGR_LS_GR;
+    let mut bits = RlgrBitWriter::new(out);
+    let mut i = 0;
+    while i < input.len() {
+        if k != 0 {
+            // Run-length mode: count zeros, then code the non-zero value that ends the run.
+            let mut zeros: u32 = 0;
+            while i < input.len() && input[i] == 0 {
+                zeros += 1;
+                i += 1;
+            }
+            let mut run_max: u32 = 1 << k;
+            while zeros >= run_max {
+                bits.put_bit(false);
+                zeros -= run_max;
+                kp = (kp + RLGR_UP_GR).min(RLGR_KP_MAX);
+                k = kp >> RLGR_LS_GR;
+                run_max = 1 << k;
+            }
+            bits.put_bit(true);
+            bits.put_bits(k as usize, zeros);
+            if i < input.len() {
+                let value = input[i];
+                i += 1;
+                let magnitude = u32::from(value.unsigned_abs());
+                bits.put_bit(value < 0);
+                rlgr_code_gr(&mut bits, &mut krp, magnitude - 1);
+            }
+            kp = kp.saturating_sub(RLGR_DN_GR);
+            k = kp >> RLGR_LS_GR;
+        } else {
+            // Golomb-Rice mode: one value at a time.
+            let value = input[i];
+            i += 1;
+            let two_mag_sign = u32::from(value.unsigned_abs()) * 2 - u32::from(value < 0);
+            rlgr_code_gr(&mut bits, &mut krp, two_mag_sign);
+            if two_mag_sign == 0 {
+                kp = (kp + RLGR_UQ_GR).min(RLGR_KP_MAX);
+            } else {
+                kp = kp.saturating_sub(RLGR_DQ_GR);
+            }
+            k = kp >> RLGR_LS_GR;
+        }
+    }
+    if bits.overflow {
+        None
+    } else {
+        Some(bits.bytes())
+    }
+}
+
+/// Encodes one 4096-coefficient component: forward DWT, base quantization (right-shift
+/// toward zero by `q - 1` per band), LL3 delta coding and RLGR1. The progressive quality
+/// pass is lossless (BitPos 0 for every band), so `TILE_SIMPLE` carries the full detail
+/// left after base quantization and needs no upgrade passes.
+fn encode_progressive_component(
+    coefficients: &mut [i16],
+    out: &mut [u8],
+    base_quant: &ComponentCodecQuant,
+) -> Option<usize> {
+    let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
+    dwt::encode(coefficients, &mut temp);
+    for (band_idx, &(offset, count)) in PROGRESSIVE_BANDS.iter().enumerate() {
+        let shift = base_quant.for_band(band_idx).saturating_sub(1);
+        if shift == 0 {
+            continue;
+        }
+        for coeff in &mut coefficients[offset..offset + count] {
+            let value = i32::from(*coeff);
+            let shifted = if value >= 0 { value >> shift } else { -((-value) >> shift) };
+            *coeff = shifted as i16;
+        }
+    }
+    subband_reconstruction::encode(&mut coefficients[4032..]);
+    rlgr1_encode(coefficients, out)
+}
+
+/// One changed 64×64 tile encoded as a RemoteFX Progressive `TILE_SIMPLE`: three RLGR1
+/// component streams plus the pixel rect the client may blit (edge tiles are smaller).
+struct ProgressiveTileData {
+    x_idx: u16,
+    y_idx: u16,
+    rect: RfxRectangle,
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+}
+
+/// Reusable buffers for encoding one progressive tile at a time (no per-tile allocations
+/// besides the three output streams that end up on the wire).
+struct ProgressiveScratch {
+    rgba: Vec<u8>,
+    y: Vec<i16>,
+    cb: Vec<i16>,
+    cr: Vec<i16>,
+    out_y: Vec<u8>,
+    out_cb: Vec<u8>,
+    out_cr: Vec<u8>,
+}
+
+impl ProgressiveScratch {
+    fn new() -> Self {
+        Self {
+            rgba: vec![0u8; TILE * TILE * 4],
+            y: vec![0i16; COEFFICIENTS_PER_COMPONENT],
+            cb: vec![0i16; COEFFICIENTS_PER_COMPONENT],
+            cr: vec![0i16; COEFFICIENTS_PER_COMPONENT],
+            out_y: vec![0u8; RLGR_SCRATCH],
+            out_cb: vec![0u8; RLGR_SCRATCH],
+            out_cr: vec![0u8; RLGR_SCRATCH],
+        }
+    }
+
+    /// Encodes a `tw`×`th` BGRA tile (tightly packed, top-left of the 64×64 grid cell) as
+    /// `TILE_SIMPLE` at base quantization `quant` and full progressive quality. Pixels outside
+    /// the valid rect are edge-replicated so the DWT sees no artificial cliff; the client
+    /// clips the blit to `rect` anyway.
+    fn encode_tile(
+        &mut self,
+        tile: &[u8],
+        tw: usize,
+        th: usize,
+        x_idx: u16,
+        y_idx: u16,
+        quant: &ComponentCodecQuant,
+    ) -> Option<ProgressiveTileData> {
+        if tw == 0 || th == 0 || tile.len() < tw * th * 4 {
+            return None;
+        }
+        for y in 0..TILE {
+            let sy = y.min(th - 1);
+            for x in 0..TILE {
+                let sx = x.min(tw - 1);
+                let src = (sy * tw + sx) * 4;
+                let dst = (y * TILE + x) * 4;
+                // BGRA in, RGBA out (`rgba_to_ycbcr` reads R, G, B at offsets 0, 1, 2).
+                self.rgba[dst] = tile[src + 2];
+                self.rgba[dst + 1] = tile[src + 1];
+                self.rgba[dst + 2] = tile[src];
+                self.rgba[dst + 3] = 0xFF;
+            }
+        }
+        rgba_to_ycbcr(&self.rgba, &mut self.y, &mut self.cb, &mut self.cr);
+        // MS-RDPEGFX progressive coefficients are 11.5 fixed point: the color conversion
+        // produces signed 8-bit Y/Cb/Cr and the DWT/quantization work on values scaled by 32
+        // (FreeRDP's yCbCrToRGB_16s8u shifts by 5; the base quant table's 6..=15 range maps to
+        // right-shifts of q - 6 after that scaling). IronRDP's `rgba_to_ycbcr` leaves the
+        // samples unscaled, so scale them here to stay wire-compatible with real clients.
+        for sample in self.y.iter_mut().chain(self.cb.iter_mut()).chain(self.cr.iter_mut()) {
+            *sample = sample.saturating_mul(32);
+        }
+        let y_len = encode_progressive_component(&mut self.y, &mut self.out_y, quant)?;
+        let cb_len = encode_progressive_component(&mut self.cb, &mut self.out_cb, quant)?;
+        let cr_len = encode_progressive_component(&mut self.cr, &mut self.out_cr, quant)?;
+        Some(ProgressiveTileData {
+            x_idx,
+            y_idx,
+            rect: RfxRectangle {
+                x: x_idx * TILE as u16,
+                y: y_idx * TILE as u16,
+                width: tw as u16,
+                height: th as u16,
+            },
+            y: self.out_y[..y_len].to_vec(),
+            cb: self.out_cb[..cb_len].to_vec(),
+            cr: self.out_cr[..cr_len].to_vec(),
+        })
+    }
+}
+
+/// Builds one RemoteFX Progressive bitmap stream for a frame: SYNC, CONTEXT, FRAME_BEGIN,
+/// one REGION holding every `TILE_SIMPLE` tile with its rect and the shared quant table, and
+/// FRAME_END. `TILE_SIMPLE` is self-contained per tile (no dependency on earlier frames), so
+/// a dropped frame can never leave the client's progressive state stale.
+fn build_progressive_stream(
+    tiles: &[ProgressiveTileData],
+    quant: &ComponentCodecQuant,
+    frame_index: u32,
+) -> Option<Vec<u8>> {
+    let mut rects = Vec::with_capacity(tiles.len());
+    let mut region_tiles = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        rects.push(tile.rect.clone());
+        region_tiles.push(ProgressiveTile::Simple(TileSimple {
+            quant_idx_y: 0,
+            quant_idx_cb: 0,
+            quant_idx_cr: 0,
+            x_idx: tile.x_idx,
+            y_idx: tile.y_idx,
+            flags: 0,
+            y_data: &tile.y,
+            cb_data: &tile.cb,
+            cr_data: &tile.cr,
+            tail_data: &[],
+        }));
+    }
+    let region = ProgressiveRegion {
+        tile_size: TILE as u8,
+        rects,
+        quant_vals: vec![*quant],
+        quant_prog_vals: Vec::new(),
+        flags: 0,
+        tiles: region_tiles,
+    };
+    let blocks = [
+        ProgressiveBlock::Sync(ProgressiveSyncPdu),
+        ProgressiveBlock::Context(ProgressiveContextPdu {
+            context_id: PROGRESSIVE_CONTEXT as u8,
+            tile_size: TILE as u16,
+            flags: 0,
+        }),
+        ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+            frame_index,
+            region_count: 1,
+        }),
+        ProgressiveBlock::Region(region),
+        ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+    ];
+    match encode_progressive_stream(&blocks) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            warn!(%error, "Failed to encode RemoteFX Progressive stream");
+            None
+        }
+    }
 }
 
 /// Shared between the EGFX factory/handler (IronRDP side) and the FFI (host side).
@@ -124,6 +551,10 @@ struct Inner {
     clear: ClearCodecEncoder,
     /// Next ClearCodec `seqNumber`; advanced only for streams actually sent.
     clear_seq: u8,
+    /// Raw path: congestion-driven RemoteFX Progressive quality tier.
+    raw_quality: RawQuality,
+    /// Raw path: next progressive `frameIndex`; advanced only for streams actually sent.
+    progressive_frame: u32,
 }
 
 fn pack(width: u16, height: u16) -> u32 {
@@ -150,6 +581,8 @@ impl VideoSession {
                 shown: Vec::new(),
                 clear: ClearCodecEncoder::new(),
                 clear_seq: 0,
+                raw_quality: RawQuality::new(),
+                progressive_frame: 0,
             }),
             channel_open: AtomicBool::new(false),
             session_size: AtomicU32::new(pack(1920, 1080)),
@@ -192,6 +625,8 @@ impl VideoSession {
         inner.shown.clear();
         inner.clear = ClearCodecEncoder::new();
         inner.clear_seq = 0;
+        inner.raw_quality = RawQuality::new();
+        inner.progressive_frame = 0;
         self.avc.store(true, Ordering::Release);
         self.frames_acked.store(0, Ordering::Release);
         self.ack_latency_us.store(0, Ordering::Release);
@@ -311,6 +746,7 @@ impl VideoSession {
             frames_in_flight: u32::try_from(inner.frames_sent.saturating_sub(acked))
                 .unwrap_or(u32::MAX),
             ack_latency_us: self.ack_latency_us.load(Ordering::Acquire),
+            raw_tier: u8::try_from(inner.raw_quality.tier).unwrap_or(u8::MAX),
         }
     }
 
@@ -486,12 +922,33 @@ impl VideoSession {
         }
         let full = inner.shown.len() != row * h;
 
-        // Encode changed tiles before taking the pipeline lock (encoding is the slow part).
+        // Congestion-driven quality tier for the progressive tiles in this frame.
+        {
+            let now = Instant::now();
+            let acked = self.frames_acked.load(Ordering::Acquire);
+            let in_flight = u32::try_from(inner.frames_sent.saturating_sub(acked)).unwrap_or(u32::MAX);
+            let latency = self.ack_latency_us.load(Ordering::Acquire);
+            let dropped = inner.frames_dropped;
+            if let Some(tier) = inner.raw_quality.update(now, in_flight, latency, dropped) {
+                let name = RAW_QUALITY_NAMES.get(tier).copied().unwrap_or("?");
+                info!(tier, name, "Raw video quality tier changed");
+            }
+        }
+        let quant = RAW_QUALITY_TIERS[inner.raw_quality.tier.min(RawQuality::MAX_TIER)];
+
+        // Encode changed 64×64 tiles before taking the pipeline lock (encoding is the slow
+        // part). Tiles ClearCodec compresses well stay lossless; photographic/high-motion
+        // tiles are collected and encoded as one RemoteFX Progressive stream below.
         let mut tiles = Vec::new();
+        let mut progressive = Vec::new();
+        let mut clear_fallback = Vec::new();
+        let mut scratch = ProgressiveScratch::new();
         let mut bytes = 0usize;
-        let mut tile_buf = Vec::with_capacity(TILE * 2 * TILE * 2 * 4);
-        for &(ty, th) in &tile_spans(h) {
-            for &(tx, tw) in &tile_spans(w) {
+        let mut tile_buf = Vec::with_capacity(TILE * TILE * 4);
+        for ty in (0..h).step_by(TILE) {
+            let th = TILE.min(h - ty);
+            for tx in (0..w).step_by(TILE) {
+                let tw = TILE.min(w - tx);
                 let changed = full
                     || (ty..ty + th).any(|y| {
                         let src = &data[y * stride + tx * 4..y * stride + (tx + tw) * 4];
@@ -505,18 +962,60 @@ impl VideoSession {
                     tile_buf
                         .extend_from_slice(&data[y * stride + tx * 4..y * stride + (tx + tw) * 4]);
                 }
+                let area = tw * th;
                 // Tile sizes are bounded by the u16 session size.
-                let bitmap_data = inner.clear.encode(&tile_buf, tw as u16, th as u16);
+                let (tw16, th16) = (tw as u16, th as u16);
+                let destination = ExclusiveRectangle {
+                    left: tx as u16,
+                    top: ty as u16,
+                    right: (tx + tw) as u16,
+                    bottom: (ty + th) as u16,
+                };
+                // IronRDP's ClearCodec encoder enables its glyph cache for tiles of at most
+                // 1024 pixels. For those (window edges) use a throwaway encoder so the tile
+                // is self-contained and a dropped frame can never desync the cache.
+                let bitmap_data = if area <= MIN_PROGRESSIVE_AREA {
+                    ClearCodecEncoder::new().encode(&tile_buf, tw16, th16)
+                } else {
+                    inner.clear.encode(&tile_buf, tw16, th16)
+                };
+                if area > MIN_PROGRESSIVE_AREA && bitmap_data.len() > CLEAR_TILE_LIMIT {
+                    let x_idx = (tx / TILE) as u16;
+                    let y_idx = (ty / TILE) as u16;
+                    if let Some(encoded) =
+                        scratch.encode_tile(&tile_buf, tw, th, x_idx, y_idx, &quant)
+                    {
+                        progressive.push(encoded);
+                        clear_fallback.push((destination, bitmap_data));
+                        continue;
+                    }
+                }
                 bytes += bitmap_data.len();
                 tiles.push(MixedTilePayload::ClearCodec {
-                    destination: ExclusiveRectangle {
-                        left: tx as u16,
-                        top: ty as u16,
-                        right: (tx + tw) as u16,
-                        bottom: (ty + th) as u16,
-                    },
+                    destination,
                     bitmap_data,
                 });
+            }
+        }
+        let mut progressive_sent = false;
+        if !progressive.is_empty() {
+            let frame_index = inner.progressive_frame;
+            if let Some(stream) = build_progressive_stream(&progressive, &quant, frame_index) {
+                bytes += stream.len();
+                tiles.push(MixedTilePayload::RemoteFxProgressive {
+                    codec_context_id: PROGRESSIVE_CONTEXT,
+                    progressive_data: stream,
+                });
+                progressive_sent = true;
+            } else {
+                // Keep the frame whole: fall back to the lossless ClearCodec payloads.
+                for (destination, bitmap_data) in clear_fallback {
+                    bytes += bitmap_data.len();
+                    tiles.push(MixedTilePayload::ClearCodec {
+                        destination,
+                        bitmap_data,
+                    });
+                }
             }
         }
         if tiles.is_empty() {
@@ -528,8 +1027,10 @@ impl VideoSession {
         let mut seq = inner.clear_seq;
         for tile in &mut tiles {
             if let MixedTilePayload::ClearCodec { bitmap_data, .. } = tile {
-                bitmap_data[1] = seq;
-                seq = seq.wrapping_add(1);
+                if bitmap_data.len() > 1 {
+                    bitmap_data[1] = seq;
+                    seq = seq.wrapping_add(1);
+                }
             }
         }
 
@@ -553,6 +1054,9 @@ impl VideoSession {
 
         if frame_id.is_some() {
             inner.clear_seq = seq;
+            if progressive_sent {
+                inner.progressive_frame = inner.progressive_frame.wrapping_add(1);
+            }
             if full {
                 inner.shown = vec![0; row * h];
             }
@@ -640,5 +1144,77 @@ impl VideoHub {
 
     pub fn session_size(&self) -> (u16, u16) {
         self.with(VideoSession::session_size, (1920, 1080))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironrdp_graphics::progressive::decode_first_pass;
+    use ironrdp_pdu::codecs::rfx::progressive::decode_progressive_stream;
+
+    fn spec_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
+        let yy = (i32::from(y) + 4096) << 16;
+        let (cb, cr) = (i32::from(cb), i32::from(cr));
+        [
+            ((cr * 91_916 + yy) >> 21).clamp(0, 255) as u8,
+            ((yy - cb * 22_527 - cr * 46_819) >> 21).clamp(0, 255) as u8,
+            ((cb * 115_992 + yy) >> 21).clamp(0, 255) as u8,
+        ]
+    }
+
+    /// A progressive TILE_SIMPLE from our encoder must decode cleanly with a stock
+    /// MS-RDPRFX decoder (RLGR1 + dequantization + inverse DWT + 11.5 fixed-point YCbCr
+    /// to RGB) and reconstruct the source tile within quantization noise.
+    #[test]
+    fn progressive_round_trip_matches_spec_scaling() {
+        let mut source = vec![0u8; 64 * 64 * 4];
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let o = (y * 64 + x) * 4;
+                source[o] = (x * 4) as u8;
+                source[o + 1] = (y * 4) as u8;
+                source[o + 2] = ((x + y) * 2) as u8;
+                source[o + 3] = 0xFF;
+            }
+        }
+        let mut scratch = ProgressiveScratch::new();
+        let quant = RAW_QUALITY_TIERS[0];
+        let encoded = scratch.encode_tile(&source, 64, 64, 0, 0, &quant).unwrap();
+        let stream = build_progressive_stream(&[encoded], &quant, 0).unwrap();
+        let blocks = decode_progressive_stream(&stream).unwrap();
+        let mut max_err = 0i32;
+        let mut sum_sq = 0f64;
+        let mut count = 0usize;
+        let mut worst = (0usize, [0u8; 3], [0u8; 3]);
+        for block in &blocks {
+            let ProgressiveBlock::Region(region) = block else { continue };
+            for tile in &region.tiles {
+                let ProgressiveTile::Simple(t) = tile else { panic!("not simple") };
+                let q = region.quant_vals[0];
+                let mut comps = [[0i16; 4096]; 3];
+                let mut sign = [0i8; 4096];
+                for (c, data) in [t.y_data, t.cb_data, t.cr_data].into_iter().enumerate() {
+                    decode_first_pass(data, &q, &ComponentCodecQuant::LOSSLESS, false, &mut comps[c], &mut sign).unwrap();
+                    let mut temp = [0i16; 4096];
+                    ironrdp_graphics::dwt::decode(&mut comps[c], &mut temp);
+                }
+                for i in 0..4096 {
+                    let got = spec_rgb(comps[0][i], comps[1][i], comps[2][i]);
+                    let want = [source[i * 4 + 2], source[i * 4 + 1], source[i * 4]];
+                    for c in 0..3 {
+                        let e = (i32::from(got[c]) - i32::from(want[c])).abs();
+                        if e > max_err { max_err = e; worst = (i, got, want); }
+                        sum_sq += f64::from(e * e);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        let mse = sum_sq / count as f64;
+        let psnr = 10.0 * (255.0 * 255.0 / mse).log10();
+        eprintln!("max round-trip error {max_err} at {worst:?}, PSNR {psnr:.2} dB");
+        assert!(max_err <= 16, "max error {max_err} at {worst:?}");
+        assert!(psnr >= 42.0, "PSNR {psnr:.2} dB");
     }
 }
