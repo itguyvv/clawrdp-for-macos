@@ -416,15 +416,6 @@ extension ServerController {
         // Content sanity check: if frames are flowing but the captured picture is essentially
         // black, the virtual display itself is blank (topology/display issue), not a sending
         // problem — say so loudly so a remote "black screen" report can be traced.
-        let luma = video.capturedLuma
-        if luma > 0.1, luma < 8 {
-            blackCaptureSeconds += 1
-            if blackCaptureSeconds == 3 {
-                log.notice("Captured content appears BLACK (mean luma \(Int(luma), privacy: .public)) for \(self.blackCaptureSeconds, privacy: .public) s — the virtual display itself is blank")
-            }
-        } else {
-            blackCaptureSeconds = 0
-        }
         if let core = server?.videoStats {
             // Frames the core refused (e.g. waiting for a keyframe) are drops too.
             let coreDropped = Int(core.frames_dropped &- lastCoreDropped)
@@ -447,16 +438,29 @@ extension ServerController {
         // frames) so a remote "black screen" report can be matched against what the server
         // actually captured, encoded and sent.
         quietStatsSeconds = encoded == 0 ? quietStatsSeconds + 1 : 0
+        // Content sanity check: if frames are flowing but the captured picture is essentially
+        // black, the virtual display itself is blank (topology/display issue), not a sending
+        // problem — say so loudly so a remote "black screen" report can be traced.
+        let luma = video.capturedLuma
+        if luma > 0.1, luma < 8 {
+            blackCaptureSeconds += 1
+            if blackCaptureSeconds == 3 {
+                log.notice("Captured content appears BLACK (mean luma \(Int(luma), privacy: .public)) for \(self.blackCaptureSeconds, privacy: .public) s — the virtual display itself is blank")
+            }
+        } else {
+            blackCaptureSeconds = 0
+        }
+        let lumaInt = Int(luma)
         if quietStatsSeconds > 0 {
             if quietStatsSeconds == 1 || quietStatsSeconds.isMultiple(of: 5) {
                 if quietStatsSeconds >= 5 {
-                    log.notice("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s): \(text, privacy: .public)")
+                    log.notice("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s) luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
                 } else {
-                    log.info("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s): \(text, privacy: .public)")
+                    log.info("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s) luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
                 }
             }
         } else if quietStatsSeconds.isMultiple(of: 5) {
-            log.info("Video stats: \(text, privacy: .public)")
+            log.info("Video stats luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
         }
     }
 }

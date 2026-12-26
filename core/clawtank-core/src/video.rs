@@ -86,6 +86,17 @@ const MIN_PROGRESSIVE_AREA: usize = 1024;
 /// RemoteFX Progressive encodes much more cheaply. Text and UI tiles compress far below it
 /// and stay lossless.
 const CLEAR_TILE_LIMIT: usize = 3_072;
+
+/// RemoteFX Progressive is used by default for large photo/motion tiles (the hybrid path).
+/// Setting `CLAWTANK_RAW_PROGRESSIVE=0` in the environment forces the pre-hybrid behaviour
+/// (ClearCodec only) — an escape hatch if a client's Progressive decoder misbehaves.
+fn progressive_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("CLAWTANK_RAW_PROGRESSIVE").map(|v| v != "0").unwrap_or(true)
+    })
+}
 /// RLGR1 scratch space per component. A worst-case 4096-coefficient component needs well
 /// under 48 KiB; our RLGR1 writer reports overflow instead of panicking anyway.
 const RLGR_SCRATCH: usize = 48 * 1024;
@@ -979,7 +990,10 @@ impl VideoSession {
                 } else {
                     inner.clear.encode(&tile_buf, tw16, th16)
                 };
-                if area > MIN_PROGRESSIVE_AREA && bitmap_data.len() > CLEAR_TILE_LIMIT {
+                if progressive_enabled()
+                    && area > MIN_PROGRESSIVE_AREA
+                    && bitmap_data.len() > CLEAR_TILE_LIMIT
+                {
                     let x_idx = (tx / TILE) as u16;
                     let y_idx = (ty / TILE) as u16;
                     if let Some(encoded) =
