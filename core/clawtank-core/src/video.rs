@@ -570,6 +570,12 @@ struct Inner {
     /// Input-latency governor state: true while the EGFX in-flight cap is lowered to one
     /// frame because the client acks slowly (software decode of near-lossless tiles).
     inflight_capped: bool,
+    /// Per-session codec mix: Progressive tiles are DWT-heavy for software decoders, so
+    /// when the client acks slowly at low traffic (decode-bound), the session drops them
+    /// and serves pure ClearCodec (near-trivial to decode). True = hybrid allowed.
+    progressive_allowed: bool,
+    /// Consecutive high-latency submissions while hybrid is on (decode-bound detector).
+    slow_hybrid_frames: u32,
     /// Next ClearCodec `seqNumber`; advanced only for streams actually sent.
     clear_seq: u8,
     /// Raw path: congestion-driven RemoteFX Progressive quality tier.
@@ -602,6 +608,8 @@ impl VideoSession {
                 shown: Vec::new(),
                 clear: ClearCodecEncoder::new(),
             inflight_capped: false,
+            progressive_allowed: true,
+            slow_hybrid_frames: 0,
                 clear_seq: 0,
                 raw_quality: RawQuality::new(),
                 progressive_frame: 0,
@@ -639,6 +647,8 @@ impl VideoSession {
         {
             let mut inner = self.lock();
             inner.inflight_capped = false;
+            inner.progressive_allowed = true;
+            inner.slow_hybrid_frames = 0;
         }
         let mut inner = self.lock();
         inner.handle = Some(handle);
@@ -983,6 +993,25 @@ impl VideoSession {
                     info!(max, latency_us = latency, "EGFX in-flight cap adjusted to bound input latency");
                 }
             }
+            // Decode-bound detector: when the client acks slowly while we send little data,
+            // its software decoder can't keep up with RemoteFX Progressive tiles (inverse
+            // DWT per 64x64 tile is expensive on phones). Fall back to ClearCodec-only for
+            // this session - trivial to decode, slightly higher traffic. The client wins.
+            if inner.progressive_allowed {
+                if latency > 120_000 && in_flight <= 12 {
+                    inner.slow_hybrid_frames += 1;
+                    if inner.slow_hybrid_frames >= 6 {
+                        inner.progressive_allowed = false;
+                        inner.slow_hybrid_frames = 0;
+                        warn!(
+                            latency_us = latency,
+                            "Client decodes slower than we encode - serving ClearCodec only for this session"
+                        );
+                    }
+                } else {
+                    inner.slow_hybrid_frames = 0;
+                }
+            }
         }
         let quant = RAW_QUALITY_TIERS[inner.raw_quality.tier.min(RawQuality::MAX_TIER)];
 
@@ -1027,6 +1056,7 @@ impl VideoSession {
                 // and rendered black surfaces.
                 let bitmap_data = inner.clear.encode(&tile_buf, tw16, th16);
                 if progressive_enabled()
+                    && inner.progressive_allowed
                     && area > MIN_PROGRESSIVE_AREA
                     && bitmap_data.len() > CLEAR_TILE_LIMIT
                 {
