@@ -4,6 +4,15 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Fork note
+- This repository (`itguyvv/clawrdp-for-macos`) is a customized fork of
+  [HMAKT99/ClawTank](https://github.com/HMAKT99/ClawTank) (Apache-2.0), rebranded as
+  **ClawRDP** and hardened for a headless Mac mini: hybrid ClearCodec + RemoteFX
+  Progressive raw codec with a FreeRDP-byte-parity RLGR1 encoder, automatic 30–60 fps
+  with congestion-safe adaptive bitrate, H.264 caps negotiation fixes, black-surface
+  diagnostics, and all the fixes listed below.
+
+
 ### Fixed
 - One-finger touch swipes now scroll (continuous pixel wheel events, content follows the finger, locked to the swipe's dominant axis) instead of synthesizing a left-button drag, which selected text in desktop apps such as OpenCode. A quick swipe never clicks or drags; a brief rest (~0.25 s) followed by movement still starts a left-button drag for scrollbars, window moves and text selection, and a 0.5 s press-and-hold still opens the context menu.
 - Routine connection noise no longer counts toward failed-login lockout. A client's error handling counts only genuine credential rejections (for example a wrong password); TLS resets, protocol mismatches and aborted handshakes are ignored, so a valid password is not locked out by unrelated probes or mobile-client retries.
