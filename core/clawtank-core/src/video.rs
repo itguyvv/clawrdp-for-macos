@@ -567,6 +567,9 @@ struct Inner {
     /// size), or empty if the next frame must be sent whole.
     shown: Vec<u8>,
     clear: ClearCodecEncoder,
+    /// Input-latency governor state: true while the EGFX in-flight cap is lowered to one
+    /// frame because the client acks slowly (software decode of near-lossless tiles).
+    inflight_capped: bool,
     /// Next ClearCodec `seqNumber`; advanced only for streams actually sent.
     clear_seq: u8,
     /// Raw path: congestion-driven RemoteFX Progressive quality tier.
@@ -598,6 +601,7 @@ impl VideoSession {
                 frames_dropped: 0,
                 shown: Vec::new(),
                 clear: ClearCodecEncoder::new(),
+            inflight_capped: false,
                 clear_seq: 0,
                 raw_quality: RawQuality::new(),
                 progressive_frame: 0,
@@ -632,6 +636,10 @@ impl VideoSession {
 
     /// A new connection built its pipeline: forget the previous session's state.
     pub fn attach(&self, handle: GfxServerHandle) {
+        {
+            let mut inner = self.lock();
+            inner.inflight_capped = false;
+        }
         let mut inner = self.lock();
         inner.handle = Some(handle);
         inner.surface = None;
@@ -723,6 +731,10 @@ impl VideoSession {
     /// Called by the accept loop when a connection ends.
     pub fn session_ended(&self) {
         self.on_close();
+        {
+            let mut inner = self.lock();
+            inner.inflight_capped = false;
+        }
         let mut inner = self.lock();
         inner.handle = None;
         inner.surface = None;
@@ -950,6 +962,26 @@ impl VideoSession {
             if let Some(tier) = inner.raw_quality.update(now, in_flight, latency, dropped) {
                 let name = RAW_QUALITY_NAMES.get(tier).copied().unwrap_or("?");
                 info!(tier, name, "Raw video quality tier changed");
+            }
+            // Input-latency governor: when the client acks slowly (software decode of
+            // near-lossless tiles), three queued frames add up to three decode times of
+            // display delay to every new frame. Dropping the in-flight cap to one lets a
+            // fresh frame skip the stale queue; sustained fast acks restore the cap.
+            let target = if latency > 150_000 {
+                Some(1u32)
+            } else if inner.inflight_capped && latency > 0 && latency < 60_000 {
+                Some(3u32)
+            } else {
+                None
+            };
+            if let Some(max) = target {
+                if let Some(gfx) = inner.handle.as_ref() {
+                    gfx.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_max_frames_in_flight(max);
+                    inner.inflight_capped = max == 1;
+                    info!(max, latency_us = latency, "EGFX in-flight cap adjusted to bound input latency");
+                }
             }
         }
         let quant = RAW_QUALITY_TIERS[inner.raw_quality.tier.min(RawQuality::MAX_TIER)];
