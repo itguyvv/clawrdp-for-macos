@@ -81,21 +81,31 @@ pub(crate) fn preferred_capabilities() -> Vec<CapabilitySet> {
 
 /// Whether the confirmed capability set lets us send AVC420 (H.264) frames.
 /// Mirrors MS-RDPEGFX 2.2.3: V8 has no AVC, V8.1 needs `AVC420_ENABLED`, V10.x unless
-/// `AVC_DISABLED`.
+/// `AVC_DISABLED`. A V10.x set with **no flags at all** is treated as "not AVC": H.264 is a
+/// negotiated feature and a client that advertises neither `SMALL_CACHE` nor any AVC bit has
+/// not asked for it — sending AVC420 frames to such clients leaves them with a black surface
+/// (observed with a client that confirmed `V10_7 { flags: 0x0 }`). Those clients fall back to
+/// the raw ClearCodec + RemoteFX Progressive path, which every EGFX client can decode.
 pub(crate) fn avc420_allowed(caps: &CapabilitySet) -> bool {
     match caps {
         CapabilitySet::V8 { .. } => false,
         CapabilitySet::V8_1 { flags } => flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
         CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
-            !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+            !flags.is_empty() && !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
         }
         CapabilitySet::V10_1 => true,
-        CapabilitySet::V10_3 { flags } => !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+        CapabilitySet::V10_3 { flags } => {
+            !flags.is_empty() && !flags.contains(CapabilitiesV103Flags::AVC_DISABLED)
+        }
         CapabilitySet::V10_4 { flags }
         | CapabilitySet::V10_5 { flags }
         | CapabilitySet::V10_6 { flags }
-        | CapabilitySet::V10_6Err { flags } => !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
-        CapabilitySet::V10_7 { flags } => !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+        | CapabilitySet::V10_6Err { flags } => {
+            !flags.is_empty() && !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
+        }
+        CapabilitySet::V10_7 { flags } => {
+            !flags.is_empty() && !flags.contains(CapabilitiesV107Flags::AVC_DISABLED)
+        }
     }
 }
 
@@ -179,6 +189,21 @@ mod tests {
                 flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED
             }
         );
+        assert!(!avc420_allowed(&negotiated));
+    }
+
+    #[test]
+    fn client_without_flags_gets_raw_path() {
+        // A client that confirmed V10_7 with no flags at all advertised neither H.264 nor
+        // anything else; sending AVC420 frames to it produced a black surface. It must get
+        // the raw ClearCodec + Progressive path instead.
+        let negotiated = CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        };
+        assert!(!avc420_allowed(&negotiated));
+        let negotiated = CapabilitySet::V10 {
+            flags: CapabilitiesV10Flags::empty(),
+        };
         assert!(!avc420_allowed(&negotiated));
     }
 
