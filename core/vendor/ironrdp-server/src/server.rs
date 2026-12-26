@@ -1324,6 +1324,25 @@ impl RdpServer {
                             .get_channel_id_by_type::<dvc::DrdynvcServer>()
                             .context("DRDYNVC channel not found")?;
                         let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
+                        // P4: route EGFX through the UDP tunnel when it is ready.
+                        // mstsc demuxes DVC PDUs by channel id from BOTH transports
+                        // ([MS-RDPBCGR] 5.4.4); moving the whole EGFX channel keeps
+                        // its per-channel ordering intact. Backlog or tunnel loss
+                        // falls back to TCP for that frame.
+                        if crate::udp_transport::tunnel_ready() {
+                            match crate::udp_transport::send_global(data) {
+                                Ok(()) => {
+                                    debug!("EGFX frame routed via UDP tunnel");
+                                    continue;
+                                }
+                                Err(back) => {
+                                    // tunnel refused it — send the returned frame
+                                    // over TCP instead
+                                    writer.write_all(&back).await?;
+                                    continue;
+                                }
+                            }
+                        }
                         writer.write_all(&data).await?;
                     }
                 },
@@ -1475,6 +1494,40 @@ impl RdpServer {
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
             loop {
+                // P4: tunnel-received client→server DVC payloads (EGFX acks etc.)
+                // are injected into the DRDYNVC processor exactly like TCP-arrived
+                // MCS data on the drdynvc channel. Drained each loop iteration.
+                {
+                    let mut this = this.lock().await;
+                    let payloads = crate::udp_transport::take_inbound_dvc();
+                    if !payloads.is_empty() {
+                        let Some(drdynvc_id) =
+                            this.get_channel_id_by_type::<dvc::DrdynvcServer>()
+                        else {
+                            continue;
+                        };
+                        for payload in payloads {
+                            let Some(svc) =
+                                this.static_channels.get_by_channel_id_mut(drdynvc_id)
+                            else {
+                                continue;
+                            };
+                            match svc.process(&payload) {
+                                Ok(response_pdus) => {
+                                    let response = server_encode_svc_messages(
+                                        response_pdus,
+                                        drdynvc_id,
+                                        user_channel_id,
+                                    )?;
+                                    writer.write_all(&response).await?;
+                                }
+                                Err(e) => {
+                                    debug!(error = %e, "tunnel DVC injection failed")
+                                }
+                            }
+                        }
+                    }
+                }
                 let (action, bytes) = reader.read_pdu().await?;
                 let mut this = this.lock().await;
                 match this

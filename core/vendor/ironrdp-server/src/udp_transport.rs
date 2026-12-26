@@ -48,6 +48,59 @@ struct ExpectedTunnel {
 
 static EXPECTED_TUNNEL: Mutex<Option<ExpectedTunnel>> = Mutex::new(None);
 
+/// True while a tunnel is fully established (SYN+TLS+TunnelCreate all done).
+static TUNNEL_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Server→client DVC payloads (EGFX) waiting for the tunnel loop to encrypt and
+/// send. `send_global` falls back to TCP (returns false) when the backlog exceeds
+/// [`GLOBAL_DVC_LIMIT_BYTES`].
+static GLOBAL_DVC: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+static GLOBAL_DVC_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const GLOBAL_DVC_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Client→server DVC payloads (EGFX acks etc.) received over the tunnel, to be
+/// injected into the session's DRDYNVC processor by `server.rs`.
+static INBOUND_DVC: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+
+/// Whether the established tunnel can carry DVC traffic right now.
+pub fn tunnel_ready() -> bool {
+    TUNNEL_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Queues server→client DVC data (EGFX) for the tunnel. Returns Ok(()) when
+/// queued; Err(data) hands the frame back for TCP fallback when the tunnel is
+/// not ready or the backlog exceeds the limit.
+pub fn send_global(data: Vec<u8>) -> Result<(), Vec<u8>> {
+    if !tunnel_ready() {
+        return Err(data);
+    }
+    let add = data.len();
+    let mut q = match GLOBAL_DVC.lock() {
+        Ok(q) => q,
+        Err(_) => return Err(data),
+    };
+    if GLOBAL_DVC_BYTES.load(std::sync::atomic::Ordering::Relaxed) + add > GLOBAL_DVC_LIMIT_BYTES {
+        return Err(data); // tunnel backing up → TCP fallback
+    }
+    q.push_back(data);
+    GLOBAL_DVC_BYTES.fetch_add(add, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Drains tunnel-received client→server DVC payloads for DVC-layer injection.
+pub fn take_inbound_dvc() -> Vec<Vec<u8>> {
+    match INBOUND_DVC.lock() {
+        Ok(mut q) => q.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn push_inbound_dvc(chunk: Vec<u8>) {
+    if let Ok(mut q) = INBOUND_DVC.lock() {
+        q.push_back(chunk);
+    }
+}
+
 /// Called by `server.rs` right before it writes the Multitransport Request PDU.
 pub fn expect_tunnel(request_id: u32, cookie: [u8; 16]) {
     if let Ok(mut e) = EXPECTED_TUNNEL.lock() {
@@ -103,6 +156,12 @@ fn accept_loop(socket: UdpSocket, ctx: SslContext) {
             Ok(()) => info!("UDP tunnel ended normally"),
             Err(e) => debug!(error = %e, "UDP tunnel ended"),
         }
+        // Graphics/DVC immediately fall back to TCP while no tunnel is up.
+        TUNNEL_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut q) = GLOBAL_DVC.lock() {
+            q.clear();
+        }
+        GLOBAL_DVC_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -192,11 +251,49 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
     info!("UDP tunnel: TLS established ({})", tls.ssl().version_str());
 
     // -- Phase 4: tunnel PDUs. Validate the client's TunnelCreateRequest, answer
-    // S_OK, then drain DVC data (graphics routing through the tunnel is P4).
+    // S_OK, then carry DVC traffic both ways (EGFX routing is the point of P4).
     let mut pdu_buf: Vec<u8> = Vec::new();
     let mut create_done = false;
     let mut last_rx = Instant::now();
     loop {
+        // Server→client DVC (EGFX) queued by the session: frame into
+        // RDP_TUNNEL_DATA PDUs and write through TLS (the tunnel payload is
+        // TLS-protected per [MS-RDPEMT]; never send plaintext).
+        if TUNNEL_READY.load(std::sync::atomic::Ordering::Relaxed) {
+            let batch: Vec<Vec<u8>> = {
+                let mut taken = Vec::new();
+                let mut taken_bytes = 0usize;
+                if let Ok(mut q) = GLOBAL_DVC.lock() {
+                    while let Some(item) = q.pop_front() {
+                        taken_bytes += item.len();
+                        taken.push(item);
+                        if taken_bytes > 128 * 1024 {
+                            break;
+                        }
+                    }
+                }
+                GLOBAL_DVC_BYTES.fetch_sub(taken_bytes, std::sync::atomic::Ordering::Relaxed);
+                taken
+            };
+            for data in &batch {
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    let n = (data.len() - offset).min(60000);
+                    let mut frame_pdu = Vec::with_capacity(RDPTUNNEL_HEADER_LENGTH + n);
+                    frame_pdu.push(RDPTUNNEL_ACTION_DATA);
+                    frame_pdu.extend_from_slice(&(n as u16).to_le_bytes());
+                    frame_pdu.push(RDPTUNNEL_HEADER_LENGTH as u8);
+                    frame_pdu.extend_from_slice(&data[offset..offset + n]);
+                    offset += n;
+                    tls.write_all(&frame_pdu).map_err(|e| format!("TLS write DVC: {e}"))?;
+                }
+            }
+            if !batch.is_empty() {
+                tls.flush().map_err(|e| format!("flush: {e}"))?;
+                flush_outbound(socket, peer, &mut rudp, tls.get_mut());
+            }
+        }
+
         let mut buf = [0u8; 4096];
         match tls.ssl_read(&mut buf) {
             Ok(0) => return Err("TLS closed by peer".into()),
@@ -292,12 +389,15 @@ fn process_tunnel_pdus(
                     return Err("TunnelCreateRequest requestId/cookie mismatch".into());
                 }
                 *create_done = true;
-                info!("UDP tunnel established (create validated; DVC routing is P4)");
+                TUNNEL_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+                info!("UDP tunnel established (create validated) — EGFX now routes here");
             }
             RDPTUNNEL_ACTION_DATA => {
-                // DVC PDU (EGFX etc.). Routing into the session's DVC layer is P4;
-                // count and drop so the tunnel stays healthy.
-                debug!(len = payload.len(), "UDP tunnel: DVC data dropped (P4 pending)");
+                // DVC PDU from the client (EGFX acks etc.) → injected into the
+                // session's DRDYNVC processor by server.rs.
+                if !payload.is_empty() {
+                    push_inbound_dvc(payload);
+                }
             }
             other => {
                 debug!(action = other, "UDP tunnel: ignoring tunnel PDU action");
@@ -678,10 +778,63 @@ mod tests {
         let hr = u32::from_le_bytes([resp[hstart], resp[hstart + 1], resp[hstart + 2], resp[hstart + 3]]);
         assert_eq!(hr, 0, "hrResponse S_OK");
 
-        // Phase 4: server must keep the tunnel healthy afterwards (idle loop).
-        std::thread::sleep(Duration::from_millis(300));
-        tls.write_all(b"probe").unwrap();
+        // Phase 4: DVC routing.
+        // Server→client: queue an "EGFX frame" and expect it inside a
+        // RDP_TUNNEL_DATA PDU (TLS-decrypted).
+        assert!(tunnel_ready(), "tunnel marked ready after CREATE");
+        let frame = b"egfx-frame-payload".to_vec();
+        send_global(frame.clone()).expect("frame queued");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let dvc_payload = loop {
+            let mut rbuf = [0u8; 4096];
+            match tls.ssl_read(&mut rbuf) {
+                Ok(n) if n > 0 => {
+                    let mut got = None;
+                    let mut stream = rbuf[..n].to_vec();
+                    while stream.len() >= RDPTUNNEL_HEADER_LENGTH {
+                        let action = stream[0] & 0x0F;
+                        let plen = u16::from_le_bytes([stream[1], stream[2]]) as usize;
+                        let hlen = stream[3] as usize;
+                        if stream.len() < hlen + plen {
+                            break;
+                        }
+                        if action == RDPTUNNEL_ACTION_DATA {
+                            got = Some(stream[hlen..hlen + plen].to_vec());
+                        }
+                        stream.drain(..hlen + plen);
+                    }
+                    if let Some(p) = got {
+                        break p;
+                    }
+                }
+                Ok(_) => {}
+                Err(ref e)
+                    if e.code() == openssl::ssl::ErrorCode::WANT_READ
+                        || e.code() == openssl::ssl::ErrorCode::WANT_WRITE => {}
+                Err(e) => panic!("client TLS read failed: {e}"),
+            }
+            assert!(Instant::now() < deadline, "server→client DVC frame never arrived");
+        };
+        assert_eq!(dvc_payload, frame, "EGFX frame intact over the tunnel");
+
+        // Client→server: tunnel PDU DATA → lands in the inbound DVC queue.
+        let mut out = Vec::new();
+        out.push(RDPTUNNEL_ACTION_DATA);
+        out.extend_from_slice(&15u16.to_le_bytes());
+        out.push(RDPTUNNEL_HEADER_LENGTH as u8);
+        out.extend_from_slice(b"dvc-from-client");
+        tls.write_all(&out).unwrap();
         tls.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let inbound = loop {
+            let v = take_inbound_dvc();
+            if !v.is_empty() {
+                break v;
+            }
+            assert!(Instant::now() < deadline, "client→server DVC never arrived");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(inbound[0], b"dvc-from-client", "client DVC payload intact");
 
         println!("MS-RDPEMT tunnel E2E PASS");
         drop(tls);
