@@ -65,6 +65,11 @@ final class VideoSession: @unchecked Sendable {
     /// Mean luma (0...255) of the most recent captured frame, guarded by `lock`; 0 until the
     /// first frame. Lets the controller tell a black virtual display from a sending failure.
     private var lastCapturedLuma: Double = 0
+    /// Raw path only: capture/submit rate the client can keep up with (30 or 15 fps). When the
+    /// client's software decode can't drain near-lossless frames fast enough, acks lag behind,
+    /// the core fills up and the server skips most frames — halving the rate halves the client
+    /// decode load and bounds the perceived input latency. Guarded by `lock`.
+    private var rawFps: Int = 30
     /// ABR ceilings for the 30 fps base and the 60 fps motion boost (set in `start`).
     private var baseTarget = 0
     private var boostTarget = 0
@@ -117,6 +122,25 @@ final class VideoSession: @unchecked Sendable {
 
     /// Active capture/encode frame rate (30 or 60 in automatic mode).
     var activeFrameRate: Int { lock.withLock { currentFrameRate } }
+
+    /// Raw path only: adjusts the capture rate to the client's decode speed (30 or 15 fps).
+    /// Returns true when the rate changed and capture must be updated.
+    func setRawFrameRate(_ fps: Int) -> Bool {
+        guard isRaw, fps != rawFps, fps == 15 || fps == 30 else { return false }
+        let changed = lock.withLock { () -> Bool in
+            if rawFps == fps { return false }
+            rawFps = fps
+            return true
+        }
+        if changed {
+            capture?.setFrameRate(fps)
+            log.info("Raw fps 30 → \(fps, privacy: .public) (matched to client decode speed)")
+        }
+        return changed
+    }
+
+    /// Current throttled raw frame rate (for the stats readout).
+    var activeRawFrameRate: Int { lock.withLock { rawFps } }
 
     /// Mean luma of the most recent captured frame (0 until the first frame arrives).
     var capturedLuma: Double { lock.withLock { lastCapturedLuma } }

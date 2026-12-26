@@ -69,6 +69,8 @@ final class ServerController: ObservableObject {
     private var lastCoreDropped: UInt64 = 0
     private var quietStatsSeconds = 0
     private var blackCaptureSeconds = 0
+    private var slowAckSeconds = 0
+    private var fastAckSeconds = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -356,6 +358,8 @@ extension ServerController {
             lastCoreDropped = server.videoStats.frames_dropped
             quietStatsSeconds = 0
             blackCaptureSeconds = 0
+            slowAckSeconds = 0
+            fastAckSeconds = 0
             do {
                 try await video.start()
                 displayDescription = "\(target.isVirtual ? "Virtual" : "Physical") display \(width)×\(height)"
@@ -451,6 +455,21 @@ extension ServerController {
             blackCaptureSeconds = 0
         }
         let lumaInt = Int(luma)
+        // Raw path client-speed governor: the near-lossless frames are decoded in software by
+        // the client, so match the send rate to how fast it actually acks. Slow acks (client
+        // decode lag) throttle capture to 15 fps; sustained fast acks restore 30 fps.
+        if video.isRaw, let server {
+            let rttMs = Double(server.videoStats.ack_latency_us) / 1000
+            if rttMs > 120 {
+                slowAckSeconds += 1
+                fastAckSeconds = 0
+                if slowAckSeconds == 3 { video.setRawFrameRate(15) }
+            } else if rttMs > 0.1 {
+                slowAckSeconds = 0
+                fastAckSeconds += 1
+                if fastAckSeconds == 5, video.activeRawFrameRate == 15 { video.setRawFrameRate(30) }
+            }
+        }
         if quietStatsSeconds > 0 {
             if quietStatsSeconds == 1 || quietStatsSeconds.isMultiple(of: 5) {
                 if quietStatsSeconds >= 5 {
