@@ -7,6 +7,7 @@ pub use {tokio, tokio_rustls};
 mod macros;
 pub mod rdpei;
 pub mod rdpudp2;
+pub mod udp_transport;
 
 pub mod autodetect;
 mod builder;

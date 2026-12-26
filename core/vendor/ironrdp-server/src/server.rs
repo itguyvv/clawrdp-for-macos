@@ -1121,8 +1121,32 @@ impl RdpServer {
                     const TRANSPORT_REQ: u16 = 0x0002;
                     const TRANSPORT_RSP: u16 = 0x0004;
                     const HEARTBEAT: u16 = 0x4000;
+                    if flags_hi == 0 && flags & TRANSPORT_REQ != 0 {
+                        // Multitransport Request (MS-RDPBCGR 2.2.14.3.1.1):
+                        // header(4) + requestId(4) + requestedProtocols(2) + reserved(2)
+                        // + securityCookie(16) = 28 bytes total. Reply
+                        // SEC_TRANSPORT_RSP (hrResponse = 0) so the client proceeds with
+                        // the UDP tunnel, and notify the UDP listener hook.
+                        const REQUEST_ID_LEN: usize = 4 + 4;
+                        let request_id = if bytes.len() >= REQUEST_ID_LEN + 2 {
+                            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+                        } else {
+                            0
+                        };
+                        info!(request_id, "Multitransport Request → accepting UDP tunnel");
+                        let mut rsp = Vec::with_capacity(12);
+                        rsp.extend_from_slice(&TRANSPORT_RSP.to_le_bytes());
+                        rsp.extend_from_slice(&0u16.to_le_bytes()); // flags_hi = 0
+                        rsp.extend_from_slice(&request_id.to_le_bytes());
+                        rsp.extend_from_slice(&0u32.to_le_bytes()); // hrResponse = S_OK
+                        if let Err(e) = writer.write_all(&rsp).await {
+                            warn!(error = %e, "failed to write SEC_TRANSPORT_RSP");
+                        }
+                        crate::udp_transport::notify_transport_request(request_id);
+                        return Ok(RunState::Continue);
+                    }
                     if flags_hi == 0
-                        && flags & (TRANSPORT_REQ | TRANSPORT_RSP | HEARTBEAT) != 0
+                        && flags & (TRANSPORT_RSP | HEARTBEAT) != 0
                     {
                         info!(
                             flags,
@@ -1374,7 +1398,25 @@ impl RdpServer {
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
             loop {
-                let (action, bytes) = reader.read_pdu().await?;
+                // UDP tunnel input (RDPUDP2 fastpath chunks delivered by the DTLS
+                // tunnel) is handled in the same select as TCP reads so tunnel input
+                // never waits on TCP activity.
+                let next = tokio::select! {
+                    biased;
+                    _ = crate::udp_transport::udp_input_notify().notified() => {
+                        let chunks = crate::udp_transport::drain_udp_input();
+                        for chunk in chunks {
+                            let mut this = this.lock().await;
+                            match ironrdp_core::decode::<FastPathInput>(&chunk) {
+                                Ok(input) => this.handle_fastpath(input).await,
+                                Err(e) => debug!(error = %e, "dropping malformed UDP input chunk"),
+                            }
+                        }
+                        continue;
+                    }
+                    result = reader.read_pdu() => result,
+                };
+                let (action, bytes) = next?;
                 let mut this = this.lock().await;
                 match this
                     .dispatch_pdu(

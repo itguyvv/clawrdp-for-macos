@@ -12,7 +12,9 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-openssl = { version = "0.10", features = ["vendored"] }
+# OpenSSL 3.6.3 (0.10.72): 4.x changed the DTLS dgram BIO behavior (verified broken
+# for DTLSv1_listen on this codebase). Pin deliberately — see knowledge/03-tech-deep-dive.md.
+openssl = { version = "=0.10.72", features = ["vendored"] }
 
 # Exact pins for IronRDP: see docs/research/ironrdp.md. Bump deliberately, never implicitly.
 ironrdp-server = { version = "=0.13.0", default-features = false, features = ["egfx"] }

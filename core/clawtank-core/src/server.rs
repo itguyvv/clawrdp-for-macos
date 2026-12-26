@@ -474,6 +474,18 @@ pub fn start(config: ServerConfig, sink: EventSink, input: InputSink) -> Result<
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
 
+    // UDP tunnel (MS-RDPEUDP): DTLS 1.2 + RDPUDP2 v3 on the same port/udp with the
+    // same certificate as the TCP TLS handshake. Any tunnel failure only ends the
+    // tunnel thread — the TCP session is never affected (the client falls back to
+    // TCP per [MS-RDPBCGR] 5.3).
+    if let Err(e) = ironrdp_server::udp_transport::TunnelServer::spawn(
+        local_addr.port(),
+        config.identity.cert_der.clone(),
+        config.identity.key_pkcs8_der.clone(),
+    ) {
+        warn!(error = %e, "UDP tunnel listener failed to start; continuing TCP-only");
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("clawtank-rdp-worker")

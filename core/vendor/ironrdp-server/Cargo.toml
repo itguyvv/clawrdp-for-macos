@@ -127,6 +127,17 @@ version = "0.26"
 version = "0.1"
 features = ["log"]
 
+# UDP tunnel (P2/P3): DTLS dgram BIO via openssl-sys + poll(2); pinned in the
+# workspace Cargo.lock to openssl 0.10.72 (vendored OpenSSL 3.6.3).
+[dependencies.openssl-sys]
+version = "0.9"
+
+[dependencies.libc]
+version = "0.2"
+
+[dependencies.foreign-types]
+version = "0.3"
+
 [dev-dependencies.tokio]
 version = "1"
 features = ["sync"]
