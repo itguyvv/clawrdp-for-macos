@@ -3,8 +3,12 @@
 // smoothed send→ack time (EGFX frame acknowledgements, which include the client's decode time).
 //
 // Policy: back off immediately on any dropped frame (×0.7, or ×0.5 on heavy loss or a deep ack
-// queue), or when the ack latency shows a queue building (×0.7, or ×0.5 when far past the
-// baseline); recover after 2 healthy seconds (×1.15), never below a floor or above the target.
+// queue). A single second of high latency alone does NOT back off — client decode hiccups and
+// momentary stalls show up as latency spikes, and cutting the bit rate for them only degrades
+// colour fidelity — but two consecutive seconds past the latency baseline do, gently (×0.85;
+// ×0.5 when far past it). Recover after 2 healthy seconds (×1.15), never below the floor or
+// above the target. The floor is deliberately high (target/4, ≥2.5 Mbit/s): below that the
+// encoder starts crushing chroma and large grey/white areas visibly drift warm and cold.
 // Latency is judged relative to the best latency seen this session, so a slow-but-steady link
 // isn't mistaken for congestion. The target itself can move: the adaptive frame rate raises it
 // when motion switches the session from the 30 fps base to 60 fps and lowers it again after.
@@ -24,10 +28,11 @@ struct AdaptiveBitrate: Equatable {
     private(set) var current: Int
     private var healthySeconds = 0
     private var bestLatencyMs = Double.infinity
+    private var previousLatencyBad = false
 
     init(target: Int) {
         self.target = target
-        self.floor = max(1_000_000, target / 6)
+        self.floor = max(2_500_000, target / 4)
         self.current = target
     }
 
@@ -56,15 +61,19 @@ struct AdaptiveBitrate: Equatable {
         let latencyLimit = max(80, (bestLatencyMs.isFinite ? bestLatencyMs : 0) * 3)
         let latencyBad = sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit
         let backlog = sample.framesInFlight > 6
-        // Any refused/skipped frame is real loss; a deep ack queue or a latency far past the
+        // Any refused/skipped frame is real loss; a deep ack queue or latency far past the
         // healthy baseline means the link is saturated even before frames start dropping.
         let severe = sample.skippedFrames >= 4 || sample.framesInFlight > 9
-            || (sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit * 2)
-        congested = sample.skippedFrames > 0 || backlog || latencyBad
+            || (sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit * 3)
+        // One bad-latency second alone is not congestion (could be a client decode hiccup);
+        // two in a row are.
+        congested = sample.skippedFrames > 0 || backlog || (latencyBad && previousLatencyBad)
+        previousLatencyBad = latencyBad
         let previous = current
         if congested {
             healthySeconds = 0
-            current = max(floor, Int((Double(current) * (severe ? 0.5 : 0.7)).rounded()))
+            let factor: Double = severe ? 0.5 : (sample.skippedFrames == 0 && !backlog ? 0.85 : 0.7)
+            current = max(floor, Int((Double(current) * factor).rounded()))
         } else if sample.framesSent > 0 {
             healthySeconds += 1
             if healthySeconds >= 2, current < target {
