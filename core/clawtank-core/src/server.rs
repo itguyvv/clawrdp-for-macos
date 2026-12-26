@@ -478,12 +478,19 @@ pub fn start(config: ServerConfig, sink: EventSink, input: InputSink) -> Result<
     // same certificate as the TCP TLS handshake. Any tunnel failure only ends the
     // tunnel thread — the TCP session is never affected (the client falls back to
     // TCP per [MS-RDPBCGR] 5.3).
-    if let Err(e) = ironrdp_server::udp_transport::TunnelServer::spawn(
-        local_addr.port(),
-        config.identity.cert_der.clone(),
-        config.identity.key_pkcs8_der.clone(),
-    ) {
-        warn!(error = %e, "UDP tunnel listener failed to start; continuing TCP-only");
+    //
+    // OPT-IN (CLAWTANK_RDP_UDP=1): the listener is passive, but the whole UDP
+    // feature set stays off by default after the 2026-12-27 white-screen incident
+    // (see vendor/ironrdp-server/src/server.rs). Nothing dials this port unless we
+    // send a Multitransport Request, which is gated the same way.
+    if std::env::var("CLAWTANK_RDP_UDP").as_deref() == Ok("1") {
+        if let Err(e) = ironrdp_server::udp_transport::TunnelServer::spawn(
+            local_addr.port(),
+            config.identity.cert_der.clone(),
+            config.identity.key_pkcs8_der.clone(),
+        ) {
+            warn!(error = %e, "UDP tunnel listener failed to start; continuing TCP-only");
+        }
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -1464,7 +1464,14 @@ impl RdpServer {
         // our UDP port and runs RDPUDP2 (reliable) there. Input moves off TCP → no
         // TCP head-of-line blocking on the input path. Graphics stay on TCP until
         // the lossy/FEC channel lands (P4).
-        Self::send_multitransport_request(writer, io_channel_id, user_channel_id).await;
+        //
+        // OPT-IN ONLY (CLAWTANK_RDP_UDP=1). Real-mstsc incident 2026-12-27: with the
+        // request active, a client whose path can't carry UDP back (SNAT/NAS relay)
+        // hung at a white frozen screen dialing the tunnel. Default OFF until the
+        // interop is proven end-to-end on the user's actual network path.
+        if std::env::var("CLAWTANK_RDP_UDP").as_deref() == Ok("1") {
+            Self::send_multitransport_request(writer, io_channel_id, user_channel_id).await;
+        }
 
         let mut display_updates = self.display.lock().await.updates().await?;
         let mut writer = SharedWriter::new(writer);

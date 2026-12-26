@@ -926,12 +926,12 @@ fn create_gcc_blocks(
         message_channel: message_channel_id.map(|id| gcc::ServerMessageChannelData {
             mcs_message_channel_id: id,
         }),
-        // Advertise SOFTSYNC_TCP_TO_UDP so mstsc will process our
-        // Multitransport Request PDU and dial the UDP tunnel
-        // ([MS-RDPBCGR] 5.4.1: the client MUST only process the request if the
-        // server advertised this flag in multiTransportChannelData).
-        multi_transport_channel: Some(gcc::MultiTransportChannelData {
-            flags: gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
-        }),
+        // multiTransportChannelData: intentionally NOT advertised by default.
+        // Incident 2026-12-27: advertising SOFT_SYNC_TCP_TO_UDP plus a Multitransport
+        // Request froze real mstsc clients whose network path can't carry UDP back
+        // (SNAT/NAS relay): white screen, frozen window. Re-enable together with
+        // send_multitransport_request (gated on CLAWTANK_RDP_UDP=1) only after the
+        // interop is proven on the target network path.
+        multi_transport_channel: None,
     }
 }
