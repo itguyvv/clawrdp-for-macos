@@ -17,6 +17,8 @@ rust-version = "1.88"
 ironrdp-server = { path = "vendor/ironrdp-server" }
 # Advertise SOFTSYNC_TCP_TO_UDP (UDP multitransport) — see vendor/README.md.
 ironrdp-acceptor = { path = "vendor/ironrdp-acceptor" }
+# Tolerate multitransport PDUs on the message channel (client side).
+ironrdp-session = { path = "vendor/ironrdp-session" }
 
 [profile.release]
 lto = "thin"

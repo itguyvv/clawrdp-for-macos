@@ -1366,13 +1366,21 @@ impl RdpServer {
     }
 
     /// Sends an Initiate Multitransport Request PDU (reliable RDPEUDP2 transport).
-    /// Best-effort: a client that doesn't support it just ignores the unknown PDU
-    /// (it rides the I/O channel after licensing, like the spec's server flow).
+    /// Per [MS-RDPBCGR] 5.4.1 this PDU rides the **message channel** (like
+    /// auto-detect), NOT the I/O channel — an I/O-channel delivery is a protocol
+    /// violation for mstsc ("Because of a protocol error ..."). Best-effort: a
+    /// client that doesn't support it just ignores the unknown PDU.
     async fn send_multitransport_request<W: FramedWrite>(
         writer: &mut Framed<W>,
-        io_channel_id: u16,
+        message_channel_id: Option<u16>,
         user_channel_id: u16,
     ) {
+        // Without a negotiated message channel the client doesn't expect
+        // multitransport PDUs at all.
+        let Some(message_channel_id) = message_channel_id else {
+            debug!("no message channel negotiated; skipping Multitransport Request");
+            return;
+        };
         use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 
@@ -1406,11 +1414,12 @@ impl RdpServer {
                 return;
             }
         };
-        // MCS SendData on the I/O channel (TPKT-wrapped), like every other
-        // server-to-client slow-path PDU — a bare write would corrupt framing.
+        // MCS SendData on the message channel (TPKT-wrapped) — the spec-mandated
+        // carrier for multitransport PDUs ([MS-RDPBCGR] 5.4.1). A bare write or an
+        // I/O-channel delivery would break framing/protocol for mstsc.
         let mcs_pdu = SendDataIndication {
             initiator_id: user_channel_id,
-            channel_id: io_channel_id,
+            channel_id: message_channel_id,
             user_data: encoded.into(),
         };
         let msg = match ironrdp_core::encode_vec(&X224(mcs_pdu)) {
@@ -1453,7 +1462,7 @@ impl RdpServer {
         // hung at a white frozen screen dialing the tunnel. Default OFF until the
         // interop is proven end-to-end on the user's actual network path.
         if std::env::var("CLAWTANK_RDP_UDP").as_deref() == Ok("1") {
-            Self::send_multitransport_request(writer, io_channel_id, user_channel_id).await;
+            Self::send_multitransport_request(writer, message_channel_id, user_channel_id).await;
         }
 
         let mut display_updates = self.display.lock().await.updates().await?;
@@ -1848,9 +1857,21 @@ impl RdpServer {
     }
 
     fn handle_message_channel_data(&mut self, data: SendDataRequest<'_>) {
-        // The MCS message channel currently carries only the auto-detect
-        // response. It is framed by a Basic Security Header (SEC_AUTODETECT_RSP),
-        // not a Share Control header.
+        // The MCS message channel carries auto-detect responses ([MS-RDPBCGR]
+        // 2.2.14) and multitransport responses ([MS-RDPBCGR] 2.2.15.2), both
+        // framed by a Basic Security Header, not a Share Control header.
+        if let Ok(resp) = decode::<rdp::multitransport::MultitransportResponsePdu>(
+            data.user_data.as_ref(),
+        ) {
+            info!(
+                request_id = resp.request_id,
+                hr_response = resp.hr_response,
+                "Multitransport Response received (UDP tunnel bootstrap result)"
+            );
+            // The tunnel lifecycle is driven by the UDP socket itself; the TCP-side
+            // response is informational (hr != 0 just means the client gave up).
+            return;
+        }
         match decode::<rdp::autodetect::AutoDetectRspPdu>(data.user_data.as_ref()) {
             Ok(pdu) => {
                 if let Some(ref mut ad) = self.autodetect {

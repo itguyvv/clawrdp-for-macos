@@ -13,3 +13,9 @@ Patched `create_gcc_blocks` to advertise `SOFT_SYNC_TCP_TO_UDP` in the
 server's Multitransport Request PDU ([MS-RDPBCGR] 5.4.1), so the UDP tunnel
 could never be bootstrapped. Remove this vendor when IronRDP exposes the
 flag through the acceptor config.
+
+## ironrdp-session (vendored 0.11.0)
+
+Patched `process_message_channel` to tolerate non-auto-detect PDUs. The
+message channel also carries multitransport bootstrapping PDUs
+([MS-RDPBCGR] 2.2.15); failing the whole session on them is wrong.
