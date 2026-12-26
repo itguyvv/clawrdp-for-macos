@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["clawtank-core", "clawtank-mcp"]
+members = ["clawtank-core", "clawtank-mcp", "vendor/ironrdp-server"]
 # Vendored upstream code is built but not linted or formatted as ours.
 exclude = ["vendor"]
 

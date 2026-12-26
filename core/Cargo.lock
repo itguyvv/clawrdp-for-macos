@@ -407,6 +407,7 @@ dependencies = [
  "ironrdp-session",
  "ironrdp-svc",
  "ironrdp-tokio",
+ "openssl",
  "rcgen",
  "sha2",
  "tokio",

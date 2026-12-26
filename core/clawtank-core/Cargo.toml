@@ -12,6 +12,8 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 # Exact pins for IronRDP: see docs/research/ironrdp.md. Bump deliberately, never implicitly.
 ironrdp-server = { version = "=0.13.0", default-features = false, features = ["egfx"] }
 ironrdp-cliprdr = "=0.7.0"
