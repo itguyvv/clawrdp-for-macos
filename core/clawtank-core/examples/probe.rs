@@ -158,16 +158,18 @@ async fn measure_egfx(
         bytes as f64 * 8.0 / 1000.0 / secs,
         first_frame
     );
-    if let Some(first) = recorder.bitstreams.lock().unwrap().first() {
-        let nal = first.get(4).map(|b| b & 0x1f);
-        println!(
-            "first bitstream: {} bytes, first NAL type {nal:?} (7 = SPS)",
-            first.len()
-        );
-        if let Ok(path) = std::env::var("CLAWTANK_DUMP_H264") {
-            std::fs::write(&path, first)?;
-            println!("wrote first access unit to {path}");
+    if let Ok(path) = std::env::var("CLAWTANK_DUMP_H264") {
+        let bitstreams = recorder.bitstreams.lock().unwrap();
+        let mut dump = Vec::new();
+        for au in bitstreams.iter() {
+            dump.extend_from_slice(au);
         }
+        std::fs::write(&path, &dump)?;
+        println!(
+            "wrote {} access units ({} bytes) to {path}",
+            bitstreams.len(),
+            dump.len()
+        );
     }
     Ok(())
 }

@@ -67,6 +67,7 @@ final class ServerController: ObservableObject {
     private var statsTimer: Timer?
     private var lastCounters = VideoSession.Counters()
     private var lastCoreDropped: UInt64 = 0
+    private var quietStatsSeconds = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -352,6 +353,7 @@ extension ServerController {
             self.video = video
             lastCounters = .init()
             lastCoreDropped = server.videoStats.frames_dropped
+            quietStatsSeconds = 0
             do {
                 try await video.start()
                 displayDescription = "\(target.isVirtual ? "Virtual" : "Physical") display \(width)×\(height)"
@@ -427,6 +429,21 @@ extension ServerController {
         }
         videoStatus = text
         video.setOverlayText(text)
+        // Session diagnostics: log a line every 5 s (and on the first second without encoded
+        // frames) so a remote "black screen" report can be matched against what the server
+        // actually captured, encoded and sent.
+        quietStatsSeconds = encoded == 0 ? quietStatsSeconds + 1 : 0
+        if quietStatsSeconds > 0 {
+            if quietStatsSeconds == 1 || quietStatsSeconds.isMultiple(of: 5) {
+                if quietStatsSeconds >= 5 {
+                    log.notice("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s): \(text, privacy: .public)")
+                } else {
+                    log.info("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s): \(text, privacy: .public)")
+                }
+            }
+        } else if quietStatsSeconds.isMultiple(of: 5) {
+            log.info("Video stats: \(text, privacy: .public)")
+        }
     }
 }
 
