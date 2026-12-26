@@ -68,6 +68,7 @@ final class ServerController: ObservableObject {
     private var lastCounters = VideoSession.Counters()
     private var lastCoreDropped: UInt64 = 0
     private var quietStatsSeconds = 0
+    private var blackCaptureSeconds = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -354,6 +355,7 @@ extension ServerController {
             lastCounters = .init()
             lastCoreDropped = server.videoStats.frames_dropped
             quietStatsSeconds = 0
+            blackCaptureSeconds = 0
             do {
                 try await video.start()
                 displayDescription = "\(target.isVirtual ? "Virtual" : "Physical") display \(width)×\(height)"
@@ -411,6 +413,18 @@ extension ServerController {
         var text = Self.formatVideoStats(fps: encoded, bytesPerSecond: bytes,
                                          encodeMs: encoded > 0 ? encodeTime * 1000 / Double(encoded) : 0,
                                          skipped: skipped)
+        // Content sanity check: if frames are flowing but the captured picture is essentially
+        // black, the virtual display itself is blank (topology/display issue), not a sending
+        // problem — say so loudly so a remote "black screen" report can be traced.
+        let luma = video.capturedLuma
+        if luma > 0.1, luma < 8 {
+            blackCaptureSeconds += 1
+            if blackCaptureSeconds == 3 {
+                log.notice("Captured content appears BLACK (mean luma \(Int(luma), privacy: .public)) for \(self.blackCaptureSeconds, privacy: .public) s — the virtual display itself is blank")
+            }
+        } else {
+            blackCaptureSeconds = 0
+        }
         if let core = server?.videoStats {
             // Frames the core refused (e.g. waiting for a keyframe) are drops too.
             let coreDropped = Int(core.frames_dropped &- lastCoreDropped)

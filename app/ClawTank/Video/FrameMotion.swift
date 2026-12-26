@@ -10,6 +10,8 @@ import CoreVideo
 struct FrameMotion {
     private var previous: [UInt8] = []
     private let step = 16
+    /// Mean luma (0...255) of the most recent sampled frame; 0 until the first frame.
+    private(set) var lastMeanLuma: Double = 0
 
     /// Returns true when this frame differs from the previous one enough to count as motion.
     mutating func changed(_ buffer: CVPixelBuffer) -> Bool {
@@ -34,6 +36,7 @@ struct FrameMotion {
                 index += 1
             }
         }
+        lastMeanLuma = Double(samples.reduce(0) { $0 + Int($1) }) / Double(count)
         defer { previous = samples }
         guard previous.count == count else { return false }
         var sum = 0

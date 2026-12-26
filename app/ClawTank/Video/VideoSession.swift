@@ -62,6 +62,9 @@ final class VideoSession: @unchecked Sendable {
     private var motion = FrameMotion()
     /// Captured frames whose luma changed noticeably since the previous frame, guarded by `lock`.
     private var activeMotionFrames = 0
+    /// Mean luma (0...255) of the most recent captured frame, guarded by `lock`; 0 until the
+    /// first frame. Lets the controller tell a black virtual display from a sending failure.
+    private var lastCapturedLuma: Double = 0
     /// ABR ceilings for the 30 fps base and the 60 fps motion boost (set in `start`).
     private var baseTarget = 0
     private var boostTarget = 0
@@ -114,6 +117,9 @@ final class VideoSession: @unchecked Sendable {
 
     /// Active capture/encode frame rate (30 or 60 in automatic mode).
     var activeFrameRate: Int { lock.withLock { currentFrameRate } }
+
+    /// Mean luma of the most recent captured frame (0 until the first frame arrives).
+    var capturedLuma: Double { lock.withLock { lastCapturedLuma } }
 
     /// Feeds one second of network measurements; returns the bit rate in use and whether the
     /// link looked congested. Also drives the automatic 30↔60 fps switch: at least half of the
@@ -233,8 +239,10 @@ final class VideoSession: @unchecked Sendable {
     }
 
     private func handleRaw(_ buffer: CVPixelBuffer) {
+        let luma = Self.meanLumaBGRA(buffer)
         let text = lock.withLock { () -> String in
             counters.capturedFrames += 1
+            lastCapturedLuma = luma
             return overlayText
         }
         var frame = buffer
@@ -276,6 +284,28 @@ final class VideoSession: @unchecked Sendable {
         }
     }
 
+    /// Mean luma (0...255) of a BGRA buffer on a 16-pixel grid; 0 when the buffer can't be read.
+    private static func meanLumaBGRA(_ buffer: CVPixelBuffer) -> Double {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return 0 }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return 0 }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+        var total = 0
+        var count = 0
+        for y in Swift.stride(from: 0, to: height, by: 16) {
+            let line = pixels + y * stride
+            for x in Swift.stride(from: 0, to: width, by: 16) {
+                let o = x * 4  // BGRA: blue, green, red, alpha
+                total += 29 * Int(line[o]) + 150 * Int(line[o + 1]) + 77 * Int(line[o + 2])
+                count += 1
+            }
+        }
+        return count == 0 ? 0 : Double(total) / Double(count) / 255.0 * 255.0
+    }
+
     private func submitRaw(_ buffer: CVPixelBuffer) -> RdpServer.SubmitResult {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return .notReady }
@@ -290,10 +320,12 @@ final class VideoSession: @unchecked Sendable {
 
     private func handle(_ buffer: CVPixelBuffer, _ time: CMTime) {
         guard let encoder else { return }
-        let moving = adaptiveFrameRate && motion.changed(buffer)
+        let moving = motion.changed(buffer)
+        let luma = motion.lastMeanLuma
         lock.withLock {
             counters.capturedFrames += 1
-            if moving { activeMotionFrames += 1 }
+            lastCapturedLuma = luma
+            if adaptiveFrameRate, moving { activeMotionFrames += 1 }
         }
         guard server.canAcceptVideo else {
             lock.withLock { counters.skippedFrames += 1 }
