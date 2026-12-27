@@ -65,11 +65,32 @@ final class InputPipeline: @unchecked Sendable {
             return // cursor didn't move
         }
         let px = Int(point.x.rounded()), py = Int(point.y.rounded())
-        if lastPublishedPosition?.x != px || lastPublishedPosition?.y != py {
-            lastPublishedPosition = (x: px, y: py)
+        guard lastPublishedPosition?.x != px || lastPublishedPosition?.y != py else { return }
+        lastPublishedPosition = (x: px, y: py)
+        // Rate-limit to ~60/s and always carry the LATEST position: a burst of pointer
+        // PDUs queuing behind large video frames reaches the client as a stream of stale
+        // positions, which the client renders as the cursor jumping around.
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastEchoTime >= 1.0 / 60 {
+            lastEchoTime = now
             cursorPositionEcho(px, py)
+        } else {
+            pendingEcho = (px, py)
+            if !echoFlushScheduled {
+                echoFlushScheduled = true
+                queue.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in
+                    guard let self, let pending = self.pendingEcho else { self?.echoFlushScheduled = false; return }
+                    self.pendingEcho = nil
+                    self.echoFlushScheduled = false
+                    self.lastPublishedPosition = pending
+                    self.cursorPositionEcho?(pending.x, pending.y)
+                }
+            }
         }
     }
+    private var lastEchoTime = 0.0
+    private var pendingEcho: (x: Int, y: Int)?
+    private var echoFlushScheduled = false
 
     /// Session started or resized: map client coordinates onto the display being shown.
     func setSession(width: Int, height: Int, displayBounds bounds: CGRect) {

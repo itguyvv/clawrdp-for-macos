@@ -71,8 +71,7 @@ final class ServerController: ObservableObject {
     private var blackCaptureSeconds = 0
     private var slowAckSeconds = 0
     private var fastAckSeconds = 0
-    /// Running count of dropped/skipped raw frames, for the per-second drop-rate governor.
-    private var rawDroppedTotal = 0
+    private var lastCoreDroppedForGov: UInt64 = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -481,16 +480,21 @@ extension ServerController {
         // clients were pinned at 15 fps permanently, which IS the "choppy" look. Only
         // throttle when frames are actually being refused/dropped (pipeline overflowing
         // at the sized in-flight cap = the client genuinely falling behind).
+        // Measured on a real mstsc session at Retina resolution (2026-12-27): without this
+        // throttle the raw path ran at 2–14 fps with 29 Mbit/s bursts and constant skips —
+        // the client's software decoder cannot keep up with near-lossless full-screen tiles,
+        // and pointer updates queue behind the giant frames (cursor jumping). Ack latency
+        // > 120 ms is a reliable signal of that; drop to 15 fps, restore when it clears.
         if video.isRaw, let server {
-            let core = server.videoStats
-            let droppedNow = Int(core.frames_dropped) + skipped
-            let droppedPerSec = max(0, droppedNow - rawDroppedTotal)
-            rawDroppedTotal = droppedNow
-            if droppedPerSec >= 5 {
+            let rttMs = Double(server.videoStats.ack_latency_us) / 1000
+            let coreDropped = Int(server.videoStats.frames_dropped &- lastCoreDroppedForGov)
+            lastCoreDroppedForGov = server.videoStats.frames_dropped
+            let overloaded = rttMs > 120 || (coreDropped + skipped) >= 5
+            if overloaded {
                 slowAckSeconds += 1
                 fastAckSeconds = 0
                 if slowAckSeconds == 3 { video.setRawFrameRate(15) }
-            } else if droppedPerSec == 0 {
+            } else if rttMs > 0.1 {
                 slowAckSeconds = 0
                 fastAckSeconds += 1
                 if fastAckSeconds == 5, video.activeRawFrameRate == 15 { video.setRawFrameRate(30) }
