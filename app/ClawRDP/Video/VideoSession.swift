@@ -85,12 +85,26 @@ final class VideoSession: @unchecked Sendable {
     // Raw path state: newest unsent frame (guarded by `lock`), its serial submit queue, the
     // retry timer and the core's byte counter at start (for the stats readout).
     private var pendingRaw: CVPixelBuffer?
+    private var encodeLatencySamples: [Double] = []
     private let rawQueue = DispatchQueue(label: "dev.clawrdp.rawvideo", qos: .userInteractive)
     private var rawTimer: DispatchSourceTimer?
     private var coreBytesAtStart: UInt64 = 0
 
     /// Raw frames cost CPU and bandwidth per changed pixel; there's no point going faster.
     static let rawMaxFrameRate = 30
+
+    /// Append-only perf forensics (os_log info is not persisted).
+    nonisolated static func debugLog(_ line: String) {
+        let stamped = "[\(Date())] \(line)\n"
+        let url = URL(fileURLWithPath: NSString(string: "~/Library/Application Support/ClawRDP/capture-debug.log").expandingTildeInPath)
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(stamped.data(using: .utf8)!)
+            try? handle.close()
+        } else {
+            try? stamped.data(using: .utf8)?.write(to: url)
+        }
+    }
 
     init(server: RdpServer, width: Int, height: Int, target: DisplayTarget, frameRate: Int = 30,
          maxFrameRate: Int? = nil, bitRateFactor: Double = 1,
@@ -409,6 +423,14 @@ final class VideoSession: @unchecked Sendable {
         lock.withLock {
             counters.encodedFrames += 1
             counters.encodeSeconds += frame.encodeDuration
+            encodeLatencySamples.append(frame.encodeDuration)
+            if encodeLatencySamples.count >= 120 {
+                let sorted = encodeLatencySamples.sorted()
+                let avg = sorted.reduce(0.0, +) / Double(sorted.count)
+                let p95 = sorted[Int(Double(sorted.count) * 0.95)]
+                encodeLatencySamples.removeAll()
+                Self.debugLog(String(format: "VT encode: avg %.1fms p95 %.1fms max %.1fms (n=%d, %dx%d@%dfps)", avg * 1000, p95 * 1000, sorted.last! * 1000, sorted.count, contentWidth, contentHeight, currentFrameRate))
+            }
             switch result {
             case .sent:
                 counters.sentBytes += frame.data.count
