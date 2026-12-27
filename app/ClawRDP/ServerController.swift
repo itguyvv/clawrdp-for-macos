@@ -71,6 +71,8 @@ final class ServerController: ObservableObject {
     private var blackCaptureSeconds = 0
     private var slowAckSeconds = 0
     private var fastAckSeconds = 0
+    /// Running count of dropped/skipped raw frames, for the per-second drop-rate governor.
+    private var rawDroppedTotal = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -443,6 +445,10 @@ extension ServerController {
                 text += String(format: " · rtt %.0f ms · target %.1f Mbit/s%@", sample.ackLatencyMs,
                                Double(rate) / 1_000_000, congested ? " (congested)" : "")
             }
+            // Core-side pipeline state — the ground truth for smoothness diagnosis.
+            text += String(format: " · inflight %d · ack %.0f ms · cdrop %d · cap %@",
+                           Int(core.frames_in_flight), sample.ackLatencyMs, coreDropped,
+                           video.activeFrameRate != video.frameRate ? String(video.activeFrameRate) : "-")
             if video.activeFrameRate != video.frameRate {
                 text += " · \(video.activeFrameRate) fps"
             }
@@ -469,13 +475,22 @@ extension ServerController {
         // Raw path client-speed governor: the near-lossless frames are decoded in software by
         // the client, so match the send rate to how fast it actually acks. Slow acks (client
         // decode lag) throttle capture to 15 fps; sustained fast acks restore 30 fps.
+        // Raw-path client-speed governor. The previous rule dropped capture to 15 fps
+        // whenever ack latency exceeded 120 ms — but ack latency is mostly pipeline
+        // depth (decode + present + vsync of a software-decoded client), so desktop
+        // clients were pinned at 15 fps permanently, which IS the "choppy" look. Only
+        // throttle when frames are actually being refused/dropped (pipeline overflowing
+        // at the sized in-flight cap = the client genuinely falling behind).
         if video.isRaw, let server {
-            let rttMs = Double(server.videoStats.ack_latency_us) / 1000
-            if rttMs > 120 {
+            let core = server.videoStats
+            let droppedNow = Int(core.frames_dropped) + skipped
+            let droppedPerSec = max(0, droppedNow - rawDroppedTotal)
+            rawDroppedTotal = droppedNow
+            if droppedPerSec >= 5 {
                 slowAckSeconds += 1
                 fastAckSeconds = 0
                 if slowAckSeconds == 3 { video.setRawFrameRate(15) }
-            } else if rttMs > 0.1 {
+            } else if droppedPerSec == 0 {
                 slowAckSeconds = 0
                 fastAckSeconds += 1
                 if fastAckSeconds == 5, video.activeRawFrameRate == 15 { video.setRawFrameRate(30) }
@@ -490,7 +505,9 @@ extension ServerController {
                 }
             }
         } else if quietStatsSeconds.isMultiple(of: 5) {
-            log.info("Video stats luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
+            // notice level: persisted in the unified log, so a real client session can be
+            // diagnosed afterwards with `log show` (info level is not retained).
+            log.notice("Video stats luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
         }
     }
 }
