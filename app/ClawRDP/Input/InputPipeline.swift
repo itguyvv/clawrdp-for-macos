@@ -16,6 +16,10 @@ final class InputPipeline: @unchecked Sendable {
     /// a video frame — this is what makes remote control feel 1:1.
     var cursorPositionEcho: ((Int, Int) -> Void)?
 
+    /// Called for every user input event. Input activity predicts an on-screen change,
+    /// so the video session boosts to its max frame rate BEFORE the change is captured.
+    var inputActivityHandler: (() -> Void)?
+
     private var lastPublishedPosition: (x: Int, y: Int)?
 
     init(swapControlCommand: Bool, poster: EventPoster = SystemEventPoster()) {
@@ -35,6 +39,7 @@ final class InputPipeline: @unchecked Sendable {
                 lastTrustCheck = now
             }
             if trusted {
+                inputActivityHandler?()
                 injector.handle(input)
                 publishPosition(while: input)
                 if case .touch(_, let flags, _, _) = input, flags & 0x0001 != 0 {

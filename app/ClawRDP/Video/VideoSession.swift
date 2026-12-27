@@ -73,6 +73,11 @@ final class VideoSession: @unchecked Sendable {
     /// ABR ceilings for the 30 fps base and the 60 fps motion boost (set in `start`).
     private var baseTarget = 0
     private var boostTarget = 0
+    /// Until-when recent user input keeps the session at max frame rate. User input is
+    /// the *predictor* of an on-screen change: waiting for the motion detector to see
+    /// enough changed frames means the first second of every interaction runs at the
+    /// base rate — exactly the laggy feel this guards against. Guarded by `lock`.
+    private var inputActiveUntil = Date.distantPast
     let bitRateFactor: Double
     /// Raw BGRA instead of H.264 (decided by the core from the client's capabilities).
     let isRaw: Bool
@@ -151,6 +156,30 @@ final class VideoSession: @unchecked Sendable {
     /// 60 fps (and the link must not be congested); two quiet seconds — or congestion while
     /// boosted — bring it back to 30 fps. The ABR ceiling follows: the 60 fps target is the
     /// encoder's 60 fps default for the session size, the 30 fps target half of that.
+    /// User input just arrived (key/mouse/touch). Boost to the max frame rate
+    /// immediately — input activity predicts an on-screen change, and capturing at
+    /// 60 fps halves the frame-interval wait for that change. Holds the boost while
+    /// input keeps arriving (1.5 s tail), then the motion-based logic takes over.
+    func noteInputActivity(now: Date = Date()) {
+        guard !isRaw else { return }
+        let boost = lock.withLock { () -> Bool in
+            inputActiveUntil = now.addingTimeInterval(1.5)
+            guard adaptiveFrameRate, currentFrameRate < maxFrameRate else { return false }
+            currentFrameRate = maxFrameRate
+            quietSeconds = 0
+            return true
+        }
+        guard boost else { return }
+        encoder?.setExpectedFrameRate(maxFrameRate)
+        let cap = lock.withLock { capture }
+        cap?.setFrameRate(maxFrameRate)
+        let target = boostTarget
+        if let changed = lock.withLock({ adaptive?.setTarget(target) }) {
+            encoder?.setBitRate(changed)
+        }
+        log.info("Input activity → \(self.maxFrameRate, privacy: .public) fps")
+    }
+
     func adapt(_ sample: AdaptiveBitrate.Sample) -> (bitRate: Int, congested: Bool)? {
         let (changed, state, newRate, oldRate) = lock.withLock {
             () -> (Int?, AdaptiveBitrate?, Int?, Int) in
@@ -161,9 +190,14 @@ final class VideoSession: @unchecked Sendable {
             if adaptiveFrameRate {
                 let active = activeMotionFrames - lastAdaptActiveMotionFrames
                 lastAdaptActiveMotionFrames = activeMotionFrames
+                let inputHold = Date() < inputActiveUntil
                 if currentFrameRate < maxFrameRate {
                     let boostThreshold = max(15, frameRate / 2)
-                    if active >= boostThreshold, !congested {
+                    if inputHold, !congested {
+                        currentFrameRate = maxFrameRate
+                        quietSeconds = 0
+                        new = currentFrameRate
+                    } else if active >= boostThreshold, !congested {
                         currentFrameRate = maxFrameRate
                         quietSeconds = 0
                         new = currentFrameRate
@@ -173,6 +207,8 @@ final class VideoSession: @unchecked Sendable {
                         currentFrameRate = frameRate
                         quietSeconds = 0
                         new = currentFrameRate
+                    } else if inputHold {
+                        quietSeconds = 0
                     } else if active <= max(4, frameRate / 5) {
                         quietSeconds += 1
                         if quietSeconds >= 2 {
