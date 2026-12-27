@@ -569,7 +569,8 @@ struct Inner {
     clear: ClearCodecEncoder,
     /// Input-latency governor state: true while the EGFX in-flight cap is lowered to one
     /// frame because the client acks slowly (software decode of near-lossless tiles).
-    inflight_capped: bool,
+    /// Current in-flight cap (sized from ack latency; see submit_bgra).
+    inflight_cap: u32,
     /// Per-session codec mix: Progressive tiles are DWT-heavy for software decoders, so
     /// when the client acks slowly at low traffic (decode-bound), the session drops them
     /// and serves pure ClearCodec (near-trivial to decode). True = hybrid allowed.
@@ -607,7 +608,7 @@ impl VideoSession {
                 frames_dropped: 0,
                 shown: Vec::new(),
                 clear: ClearCodecEncoder::new(),
-            inflight_capped: false,
+            inflight_cap: 3,
             progressive_allowed: true,
             slow_hybrid_frames: 0,
                 clear_seq: 0,
@@ -646,7 +647,7 @@ impl VideoSession {
     pub fn attach(&self, handle: GfxServerHandle) {
         {
             let mut inner = self.lock();
-            inner.inflight_capped = false;
+            inner.inflight_cap = 3;
             inner.progressive_allowed = true;
             inner.slow_hybrid_frames = 0;
         }
@@ -709,9 +710,15 @@ impl VideoSession {
         }
     }
 
-    /// Handler callback: the client acknowledged a frame.
+    /// Handler callback: the client acknowledged a frame. Frame ids are sequential per
+    /// session and the ack is CUMULATIVE (MS-RDPEGFX 2.2.4.1: "last frame decoded"), so
+    /// the acked count is the high-water mark, not a PDU counter — otherwise batched acks
+    /// inflate `in_flight` and every congestion signal misfires.
     pub(crate) fn on_frame_ack(&self, frame_id: u32) {
-        self.frames_acked.fetch_add(1, Ordering::AcqRel);
+        // Frame ids are 0-based and sequential, so "everything up to frame_id" is
+        // frame_id + 1 frames.
+        self.frames_acked
+            .fetch_max(u64::from(frame_id) + 1, Ordering::AcqRel);
         let sent_at = self
             .send_times
             .lock()
@@ -743,7 +750,7 @@ impl VideoSession {
         self.on_close();
         {
             let mut inner = self.lock();
-            inner.inflight_capped = false;
+            inner.inflight_cap = 3;
         }
         let mut inner = self.lock();
         inner.handle = None;
@@ -973,24 +980,25 @@ impl VideoSession {
                 let name = RAW_QUALITY_NAMES.get(tier).copied().unwrap_or("?");
                 info!(tier, name, "Raw video quality tier changed");
             }
-            // Input-latency governor: when the client acks slowly (software decode of
-            // near-lossless tiles), three queued frames add up to three decode times of
-            // display delay to every new frame. Dropping the in-flight cap to one lets a
-            // fresh frame skip the stale queue; sustained fast acks restore the cap.
-            let target = if latency > 150_000 {
-                Some(1u32)
-            } else if inner.inflight_capped && latency > 0 && latency < 60_000 {
-                Some(3u32)
+            // In-flight cap sized to SUSTAIN the frame rate at the observed ack latency.
+            // The old governor dropped the cap to ONE frame when acks were slower than
+            // 150 ms — but ack latency is mostly the client's intrinsic decode+present
+            // time; starving the pipeline to one frame per round-trip does not reduce
+            // that latency, it just collapses the frame rate to 1/ack_latency (the
+            // chronic "choppy" feel). A pipeline that is `latency × fps` frames deep
+            // delivers a steady stream at the same per-frame latency.
+            let cap = if latency == 0 {
+                3
             } else {
-                None
+                ((u64::from(latency) * 60 / 1_000_000) as u32 + 2).clamp(3, 16)
             };
-            if let Some(max) = target {
+            if inner.inflight_cap != cap {
                 if let Some(gfx) = inner.handle.as_ref() {
                     gfx.lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .set_max_frames_in_flight(max);
-                    inner.inflight_capped = max == 1;
-                    info!(max, latency_us = latency, "EGFX in-flight cap adjusted to bound input latency");
+                        .set_max_frames_in_flight(cap);
+                    inner.inflight_cap = cap;
+                    info!(cap, latency_us = latency, "EGFX in-flight cap sized to ack latency");
                 }
             }
             // Decode-bound detector: when the client acks slowly while we send little data,

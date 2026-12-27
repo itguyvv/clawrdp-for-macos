@@ -19,6 +19,9 @@ ironrdp-server = { path = "vendor/ironrdp-server" }
 ironrdp-acceptor = { path = "vendor/ironrdp-acceptor" }
 # Tolerate multitransport PDUs on the message channel (client side).
 ironrdp-session = { path = "vendor/ironrdp-session" }
+# Cumulative frame-ack fix (MS-RDPEGFX 2.2.4.1): mstsc's batched acks left ghost
+# entries that kept the graphics pipeline permanently back-pressured.
+ironrdp-egfx = { path = "vendor/ironrdp-egfx" }
 
 [profile.release]
 lto = "thin"
