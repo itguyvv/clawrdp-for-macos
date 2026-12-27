@@ -115,9 +115,17 @@ final class VideoSession: @unchecked Sendable {
         self.isRaw = raw
         let base = raw ? min(frameRate, Self.rawMaxFrameRate) : frameRate
         let ceiling = raw ? base : max(base, maxFrameRate ?? base)
-        self.frameRate = base
-        self.maxFrameRate = ceiling
-        self.adaptiveFrameRate = !raw && ceiling > base
+        // H.264 sessions capture at the ceiling (60 fps) CONSTANTLY. The old 30<->60
+        // switch reconfigured the ScreenCaptureKit stream on every transition; real
+        // sessions flip-flopped several times a second (input boost vs. congestion
+        // drop) and the reconfiguration storm stalled the capture stream entirely —
+        // the encoder then sat at 0 fps and the picture froze (measured 2026-12-27).
+        // Static content costs nothing at 60 fps (tiny P-frames), and ABR still
+        // governs the bit rate, so nothing is lost by never switching.
+        let h264Rate = raw ? base : ceiling
+        self.frameRate = h264Rate
+        self.maxFrameRate = h264Rate
+        self.adaptiveFrameRate = false
         self.currentFrameRate = base
         self.bitRateFactor = bitRateFactor
         self.contentWidth = width
