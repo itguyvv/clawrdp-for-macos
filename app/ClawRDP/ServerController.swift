@@ -301,6 +301,16 @@ final class ServerController: ObservableObject {
         let publisher = CursorPublisher(scale: { input.currentScale() }, send: { server.setPointer($0) })
         publisher.start()
         cursor = publisher
+        // Pointer-position echo: the client moves its local cursor the instant the
+        // mouse input arrives instead of waiting for a captured video frame.
+        input.cursorPositionEcho = { [weak self] x, y in
+            _ = self?.server?.setPointerPosition(x: x, y: y)
+        }
+        // Input activity predicts an on-screen change: boost the frame rate now, so
+        // the captured feedback of this very interaction is at 60 fps, not 30.
+        input.inputActivityHandler = { [weak self] in
+            self?.video?.noteInputActivity()
+        }
     }
 
     private func stopInput() {
