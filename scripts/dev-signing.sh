@@ -52,9 +52,13 @@ setup() {
     fi
     security import "$tmp/key-rsa.pem" -k "$keychain" -t priv -f openssl -T /usr/bin/codesign >/dev/null
     security import "$tmp/cert.pem" -k "$keychain" -t cert -f openssl >/dev/null
+    # CRITICAL: trust the self-signed certificate. Without this, tccd refuses to
+    # anchor TCC records to the app (no Screen Recording/Accessibility list entry,
+    # no prompt) because the signature chain fails policy evaluation.
+    security add-trusted-cert -r trustRoot -k "$keychain" "$tmp/cert.pem"
+    cp "$tmp/cert.pem" "$state/ClawRDPDev.cer.pem"
     # Let codesign use the key without a GUI prompt.
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(password)" "$keychain" >/dev/null
-    cp "$tmp/cert.pem" "$state/ClawRDPDev.cer.pem"
 
     [[ -n "$(identity_hash)" ]] || { echo "error: identity not found after import" >&2; exit 1; }
     echo "created dev signing identity: $name ($(identity_hash)) in $keychain"

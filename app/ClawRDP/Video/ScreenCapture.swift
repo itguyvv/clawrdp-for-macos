@@ -46,6 +46,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// `SCStreamConfiguration` so capture only produces frames at the active rate.
     private var configuration: Configuration?
     private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
+    private static let log2 = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
 
     init(onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void,
          onStop: @escaping @Sendable (Error?) -> Void) {
@@ -59,11 +60,17 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// system add the app and show the alert. Call this (not the legacy API) from
     /// onboarding; safe to call repeatedly.
     static func requestPermission() {
+        Self.log2.info("requestPermission: preflight=\(CGPreflightScreenCaptureAccess())")
         _ = CGRequestScreenCaptureAccess() // macOS ≤ 14 prompt
         Task {
-            _ = try? await SCShareableContent.excludingDesktopWindows(
-                false, onScreenWindowsOnly: false
-            )
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: false
+                )
+                Self.log2.info("SCShareableContent: \(content.displays.count) displays, \(content.windows.count) windows")
+            } catch {
+                Self.log2.error("SCShareableContent failed: \(String(describing: error))")
+            }
         }
     }
 
