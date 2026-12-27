@@ -39,9 +39,11 @@ setup() {
 
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' RETURN
+    # NOTE: no basicConstraints/CA:false — Apple self-signed code-signing certs are
+    # plain leaf certs; CA:false makes "add-trusted-cert -d" reject trust settings
+    # (SecTrustSettingsSetTrustSettings: invalid parameters).
     openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
         -keyout "$tmp/key.pem" -out "$tmp/cert.pem" -subj "/CN=$name" \
-        -addext "basicConstraints=critical,CA:false" \
         -addext "keyUsage=critical,digitalSignature" \
         -addext "extendedKeyUsage=critical,codeSigning" 2>/dev/null
     # `security` wants a PKCS#1 ("traditional") RSA key; OpenSSL 3 writes PKCS#8 by default,
