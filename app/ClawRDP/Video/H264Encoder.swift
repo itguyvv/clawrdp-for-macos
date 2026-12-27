@@ -81,8 +81,11 @@ final class H264Encoder: @unchecked Sendable {
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, keyframeFrames),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, settings.keyframeIntervalSeconds),
             (kVTCompressionPropertyKey_AverageBitRate, settings.averageBitRate),
-            // Cap bursts at 1.5× the average over one second (bytes per second, seconds).
-            (kVTCompressionPropertyKey_DataRateLimits, [settings.averageBitRate * 3 / 16, 1] as CFArray),
+            // NOTE: deliberately NO DataRateLimits. A per-second burst cap forces
+            // VideoToolbox to stall frame output after every large keyframe (the cap
+            // refills slowly), which shows up as a periodic stutter exactly aligned
+            // with keyframe refreshes. AverageBitRate alone lets keyframes go out
+            // immediately; long-term rate is still governed by ABR.
             // Bound encoder-internal buffering: without this, VideoToolbox may hold
             // several frames before emitting output, adding hidden end-to-end latency.
             (kVTCompressionPropertyKey_MaxFrameDelayCount, 1 as CFTypeRef),
@@ -160,8 +163,7 @@ final class H264Encoder: @unchecked Sendable {
     func setBitRate(_ bitsPerSecond: Int) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
                              value: bitsPerSecond as CFTypeRef)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
-                             value: [bitsPerSecond * 3 / 16, 1] as CFArray)
+        // No DataRateLimits: per-second burst caps stall output after keyframes.
     }
 
     /// Tells VideoToolbox the expected capture rate when the adaptive frame rate switches
