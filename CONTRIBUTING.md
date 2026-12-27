@@ -1,15 +1,15 @@
-# Contributing to ClawTank
+# Contributing to ClawRDP
 
 Thanks for your interest! Bug reports, test reports, documentation fixes and code are all welcome. By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-- **Found a bug?** Open a [bug report](https://github.com/HMAKT99/ClawTank/issues/new?template=bug_report.yml) and attach **Export Diagnostics…** from the menu.
-- **Testing the beta?** Follow [docs/beta-testing.md](docs/beta-testing.md) and file a [beta test report](https://github.com/HMAKT99/ClawTank/issues/new?template=beta_report.yml).
+- **Found a bug?** Open a [bug report](https://github.com/HMAKT99/ClawRDP/issues/new?template=bug_report.yml) and attach **Export Diagnostics…** from the menu.
+- **Testing the beta?** Follow [docs/beta-testing.md](docs/beta-testing.md) and file a [beta test report](https://github.com/HMAKT99/ClawRDP/issues/new?template=beta_report.yml).
 - **Security issue?** Don't open a public issue. See [SECURITY.md](SECURITY.md).
 - **Bigger change?** Open an issue first, so we can agree on the approach before you invest time.
 
 ## Clean-room rule
 
-ClawTank is built only from:
+ClawRDP is built only from:
 - Microsoft's published RDP specifications ([MS-RDPBCGR], [MS-RDPEGFX], …)
 - Apple's public documentation
 - open-source code whose license permits reuse, credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
@@ -21,14 +21,14 @@ ClawTank is built only from:
 Requirements: an Apple silicon Mac with macOS 14+, Xcode 16+, Rust stable via [rustup](https://rustup.rs), and `brew install xcodegen swiftlint`.
 
 ```sh
-git clone https://github.com/HMAKT99/ClawTank.git && cd ClawTank
+git clone https://github.com/HMAKT99/ClawRDP.git && cd ClawRDP
 make dev-signing   # once: a local code-signing identity, so macOS permissions survive rebuilds
-make build         # Rust core + app → app/build/Build/Products/Release/ClawTank.app
+make build         # Rust core + app → app/build/Build/Products/Release/ClawRDP.app
 make test          # cargo test + XCTest
 make lint          # clippy -D warnings, rustfmt --check, swiftlint --strict
 ```
 
-For Xcode, run `make core project` and open `app/ClawTank.xcodeproj`. The project is generated from `app/project.yml` by XcodeGen, so edit that file, not the `.xcodeproj`.
+For Xcode, run `make core project` and open `app/ClawRDP.xcodeproj`. The project is generated from `app/project.yml` by XcodeGen, so edit that file, not the `.xcodeproj`.
 
 | Target | What it does |
 |---|---|
@@ -37,17 +37,17 @@ For Xcode, run `make core project` and open `app/ClawTank.xcodeproj`. The projec
 | `make audit` | `cargo audit` of Rust dependencies |
 | `make package` / `make release` | Unsigned DMG / versioned release artifacts (see [docs/releasing.md](docs/releasing.md)) |
 
-**README screenshots** are rendered from the real views with sample data: `TEST_RUNNER_CLAWTANK_SCREENSHOTS=$PWD/docs/media make test-app`.
+**README screenshots** are rendered from the real views with sample data: `TEST_RUNNER_CLAWRDP_SCREENSHOTS=$PWD/docs/media make test-app`.
 
-**Testing against the running app without a GUI client.** `core/clawtank-core/examples/probe.rs` connects like a real client (TLS and NLA), and can measure video, input, resize and audio. The usage is in [docs/testing.md](docs/testing.md). Some live tests take over the mouse and keyboard, and the real-display tests are opt-in (`TEST_RUNNER_CLAWTANK_VD_TESTS=1`).
+**Testing against the running app without a GUI client.** `core/clawrdp-core/examples/probe.rs` connects like a real client (TLS and NLA), and can measure video, input, resize and audio. The usage is in [docs/testing.md](docs/testing.md). Some live tests take over the mouse and keyboard, and the real-display tests are opt-in (`TEST_RUNNER_CLAWRDP_VD_TESTS=1`).
 
 ## Where things go
 
 Read [docs/architecture.md](docs/architecture.md) first. The key rule: **Rust never calls macOS APIs, and Swift never parses RDP.**
 
-- **Protocol work** goes in `core/clawtank-core/src/`, with an end-to-end test in `core/clawtank-core/tests/`. Those tests use IronRDP's client.
-- **macOS work** goes in `app/ClawTank/<Area>/`, with XCTest in `app/ClawTankTests/`. Inject fakes for system APIs.
-- **New C ABI functions** go only in `core/clawtank-core/src/ffi.rs`, with a Swift wrapper in `CoreBridge.swift` and tests. Keep the boundary narrow (ADR-002).
+- **Protocol work** goes in `core/clawrdp-core/src/`, with an end-to-end test in `core/clawrdp-core/tests/`. Those tests use IronRDP's client.
+- **macOS work** goes in `app/ClawRDP/<Area>/`, with XCTest in `app/ClawRDPTests/`. Inject fakes for system APIs.
+- **New C ABI functions** go only in `core/clawrdp-core/src/ffi.rs`, with a Swift wrapper in `CoreBridge.swift` and tests. Keep the boundary narrow (ADR-002).
 - **Significant or hard-to-reverse choices** get an ADR in [docs/decisions.md](docs/decisions.md).
 
 ## Conventions

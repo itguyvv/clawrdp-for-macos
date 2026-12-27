@@ -5,19 +5,19 @@
 1. Set the version in **both** `core/Cargo.toml` (`[workspace.package] version`) and `app/project.yml` (`CFBundleShortVersionString`, and bump `CFBundleVersion`).
 2. Move the changes under a `## [x.y.z] - YYYY-MM-DD` heading in `CHANGELOG.md`. The release notes are generated from it.
 3. Run `make lint test`, then `make release`. This creates the following in `dist/`:
-   - `ClawTank-x.y.z-arm64.dmg`: the app plus an /Applications link
-   - `clawtank-mcp-x.y.z-arm64.mcpb`: the MCP server as an MCP Bundle (Claude Desktop, MCP Registry)
+   - `ClawRDP-x.y.z-arm64.dmg`: the app plus an /Applications link
+   - `clawrdp-mcp-x.y.z-arm64.mcpb`: the MCP server as an MCP Bundle (Claude Desktop, MCP Registry)
    - `server.json`: the MCP Registry entry for that bundle, with its SHA-256
    - `SHA256SUMS`
    - `RELEASE_NOTES.md`: the changelog section plus install steps
 
-   The script refuses to run if the versions differ or the changelog section is missing. It verifies the DMG (integrity, layout, deep code signature, bundled `clawtank-mcp`).
+   The script refuses to run if the versions differ or the changelog section is missing. It verifies the DMG (integrity, layout, deep code signature, bundled `clawrdp-mcp`).
 
    Release builds go to `build/release/`, so they never replace your dev-signed `app/build` app and its permissions.
 4. Create a **draft** GitHub Release and review it before publishing:
    ```sh
-   gh release create vX.Y.Z dist/ClawTank-*.dmg dist/clawtank-mcp-*.mcpb dist/SHA256SUMS --draft \
-     --title "ClawTank X.Y.Z" --notes-file dist/RELEASE_NOTES.md
+   gh release create vX.Y.Z dist/ClawRDP-*.dmg dist/clawrdp-mcp-*.mcpb dist/SHA256SUMS --draft \
+     --title "ClawRDP X.Y.Z" --notes-file dist/RELEASE_NOTES.md
    ```
    Add `--prerelease` for betas.
 
@@ -35,13 +35,13 @@ mcp-publisher publish        # from the repository root
 Without credentials, builds are ad-hoc signed: users do the one-time "Open Anyway" step, and macOS asks for permissions again after each update. With an Apple Developer account:
 
 ```sh
-xcrun notarytool store-credentials clawtank-notary --apple-id … --team-id … --password <app-specific>
-export CLAWTANK_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
-export CLAWTANK_NOTARY_PROFILE=clawtank-notary
+xcrun notarytool store-credentials clawrdp-notary --apple-id … --team-id … --password <app-specific>
+export CLAWRDP_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+export CLAWRDP_NOTARY_PROFILE=clawrdp-notary
 make release
 ```
 
-`scripts/release.sh` signs `clawtank-mcp` and then the app with the hardened runtime and a timestamp, signs the DMG, notarizes it and staples it. **This path hasn't been run yet** (no Developer ID so far; ADR-024). Test it before relying on it.
+`scripts/release.sh` signs `clawrdp-mcp` and then the app with the hardened runtime and a timestamp, signs the DMG, notarizes it and staples it. **This path hasn't been run yet** (no Developer ID so far; ADR-024). Test it before relying on it.
 
 ## Updates
 

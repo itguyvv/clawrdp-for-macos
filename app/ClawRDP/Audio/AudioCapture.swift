@@ -16,7 +16,7 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         case noDisplay
     }
 
-    private let queue = DispatchQueue(label: "dev.clawtank.audio", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "dev.clawrdp.audio", qos: .userInteractive)
     private let onPCM: @Sendable (Data) -> Void
     private let onStop: @Sendable (Error) -> Void
     private let sampleRate: Int
@@ -24,7 +24,7 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     /// Display the session is showing. nil picks the first shareable display (before the
     /// video pipeline has reported one).
     private let displayID: CGDirectDisplayID?
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "audio")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "audio")
     private let lock = NSLock()
     private var stream: SCStream?
     private var stopped = false

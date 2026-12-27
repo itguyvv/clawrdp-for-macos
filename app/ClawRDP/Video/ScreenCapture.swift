@@ -38,14 +38,14 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         case noDisplay
     }
 
-    private let queue = DispatchQueue(label: "dev.clawtank.capture", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "dev.clawrdp.capture", qos: .userInteractive)
     private let onFrame: @Sendable (CVPixelBuffer, CMTime) -> Void
     private let onStop: @Sendable (Error?) -> Void
     private var stream: SCStream?
     /// Current configuration; `setFrameRate` updates it on `queue` and pushes a new
     /// `SCStreamConfiguration` so capture only produces frames at the active rate.
     private var configuration: Configuration?
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "capture")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
 
     init(onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void,
          onStop: @escaping @Sendable (Error?) -> Void) {

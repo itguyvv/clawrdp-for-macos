@@ -66,7 +66,7 @@ enum Diagnostics {
         }
         let formatter = ISO8601DateFormatter()
         return entries.compactMap { $0 as? OSLogEntryLog }
-            .filter { $0.subsystem == "dev.clawtank.ClawRDP" }
+            .filter { $0.subsystem == "dev.clawrdp.ClawRDP" }
             .map { "\(formatter.string(from: $0.date)) [\($0.category)] \($0.composedMessage)" }
             .joined(separator: "\n")
     }

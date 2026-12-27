@@ -1,16 +1,16 @@
 # Architecture
 
-ClawTank has two halves joined by a small C ABI:
+ClawRDP has two halves joined by a small C ABI:
 
-- **`libclawtank_core.a` (Rust):** the RDP protocol, built on [IronRDP](https://github.com/Devolutions/IronRDP) 0.13. It covers TLS, NLA, the graphics pipeline, virtual channels and the access policy. It never calls macOS APIs.
-- **`ClawTank.app` (Swift, SwiftUI menu-bar app):** everything specific to macOS: capture, encoding, input injection, virtual displays, the Keychain and the UI. It never parses RDP.
+- **`libclawrdp_core.a` (Rust):** the RDP protocol, built on [IronRDP](https://github.com/Devolutions/IronRDP) 0.13. It covers TLS, NLA, the graphics pipeline, virtual channels and the access policy. It never calls macOS APIs.
+- **`ClawRDP.app` (Swift, SwiftUI menu-bar app):** everything specific to macOS: capture, encoding, input injection, virtual displays, the Keychain and the UI. It never parses RDP.
 
-This split is ADR-001 and ADR-002 in [decisions.md](decisions.md). The boundary lives in `core/clawtank-core/src/ffi.rs`, and `core/include/clawtank_core.h` is generated from it by cbindgen. On the Swift side the boundary is `app/ClawTank/CoreBridge.swift`.
+This split is ADR-001 and ADR-002 in [decisions.md](decisions.md). The boundary lives in `core/clawrdp-core/src/ffi.rs`, and `core/include/clawrdp_core.h` is generated from it by cbindgen. On the Swift side the boundary is `app/ClawRDP/CoreBridge.swift`.
 
 ```mermaid
 flowchart LR
   Client["RDP client<br/>(Windows App, mstsc, FreeRDP)"]
-  subgraph Core["Rust core (libclawtank_core)"]
+  subgraph Core["Rust core (libclawrdp_core)"]
     ACC["access.rs<br/>lockout, allowlist, LAN-only"]
     SRV["server.rs<br/>IronRDP server, TLS + NLA"]
     GFX["gfx.rs / video.rs<br/>EGFX AVC420, acks"]
@@ -18,7 +18,7 @@ flowchart LR
     IN["input.rs / pointer.rs<br/>input events, cursor"]
     FFI["ffi.rs (C ABI)"]
   end
-  subgraph App["Swift host (ClawTank.app)"]
+  subgraph App["Swift host (ClawRDP.app)"]
     VID["Video/<br/>ScreenCaptureKit → VideoToolbox"]
     DSP["Display/<br/>CGVirtualDisplay"]
     INP["Input/<br/>CGEvent injection"]
@@ -27,7 +27,7 @@ flowchart LR
     AGT["Agent/<br/>loopback REST API"]
     UI["UI/ menu bar, settings"]
   end
-  MCP["clawtank-mcp<br/>(stdio MCP server)"]
+  MCP["clawrdp-mcp<br/>(stdio MCP server)"]
 
   Client <-->|TCP 3389| ACC --> SRV
   SRV --- GFX & CH & IN
@@ -58,9 +58,9 @@ Live resize arrives through the Display Control channel (`resize` in the core) a
 
 **Audio.** `AudioCapture.swift` runs a separate ScreenCaptureKit stream that captures audio only, so video restarts don't interrupt it. `PCMConverter` turns it into 48 kHz 16-bit stereo, and `audio.rs` sends it over RDPSND. Digital silence is skipped.
 
-**Clipboard and files.** `ClipboardService.swift` keeps NSPasteboard in sync with CLIPRDR (`clipboard.rs`). It handles text, RTF, HTML and images, converting with `ClipboardFormats.swift`. `FileTransfer.swift` serves file contents on demand in byte ranges, and saves incoming files to `~/Downloads/ClawTank`.
+**Clipboard and files.** `ClipboardService.swift` keeps NSPasteboard in sync with CLIPRDR (`clipboard.rs`). It handles text, RTF, HTML and images, converting with `ClipboardFormats.swift`. `FileTransfer.swift` serves file contents on demand in byte ranges, and saves incoming files to `~/Downloads/ClawRDP`.
 
-**Agent API (optional, off by default).** `HTTPServer.swift` listens on `127.0.0.1:3390` only. `AgentAPI.swift` checks per-agent bearer tokens (the app stores only their hashes) and routes each request to `AgentHost.swift`, which takes screenshots, injects input and opens apps. `clawtank-mcp` (Rust, in `core/clawtank-mcp`) wraps that REST API as an MCP server over stdio. A person using the Mac over RDP always takes priority: agent input is refused for 3 s after their last input. See [agent-api.md](agent-api.md).
+**Agent API (optional, off by default).** `HTTPServer.swift` listens on `127.0.0.1:3390` only. `AgentAPI.swift` checks per-agent bearer tokens (the app stores only their hashes) and routes each request to `AgentHost.swift`, which takes screenshots, injects input and opens apps. `clawrdp-mcp` (Rust, in `core/clawrdp-mcp`) wraps that REST API as an MCP server over stdio. A person using the Mac over RDP always takes priority: agent input is refused for 3 s after their last input. See [agent-api.md](agent-api.md).
 
 ## Security model
 
@@ -68,11 +68,11 @@ Live resize arrives through the Display Control channel (`resize` in the core) a
 |---|---|---|
 | Before any handshake | `access.rs` | Lockout (20 failures in 5 min), optional allowlist, LAN-only (private, link-local, CGNAT/Tailscale and ULA ranges) |
 | Transport | `tls.rs`, `server.rs` | TLS always, with a stable self-signed RSA-2048 identity verified by its SHA-256 fingerprint |
-| Authentication | IronRDP CredSSP | NLA required, with a dedicated ClawTank password, not the macOS one (ADR-003) |
+| Authentication | IronRDP CredSSP | NLA required, with a dedicated ClawRDP password, not the macOS one (ADR-003) |
 | Secrets | `SecurityService.swift` | Keychain for signed builds; an owner-only 0600 file for ad-hoc builds (ADR-013) |
 | Accountability | `AuditLog.swift` | JSON-lines log of every connection, failure and agent action, rotated, viewable in the app |
 
-ClawTank makes no outgoing network connections and sends no telemetry.
+ClawRDP makes no outgoing network connections and sends no telemetry.
 
 ## Threading
 
@@ -84,10 +84,10 @@ ClawTank makes no outgoing network connections and sends no telemetry.
 
 | Path | Contents |
 |---|---|
-| `core/clawtank-core/` | Rust protocol core: `src/` (modules above), `tests/` (end-to-end tests with IronRDP's client), `examples/` (`probe`, `testserver`, `files_demo`) |
-| `core/clawtank-mcp/` | The MCP server for agents |
+| `core/clawrdp-core/` | Rust protocol core: `src/` (modules above), `tests/` (end-to-end tests with IronRDP's client), `examples/` (`probe`, `testserver`, `files_demo`) |
+| `core/clawrdp-mcp/` | The MCP server for agents |
 | `core/vendor/ironrdp-server/` | IronRDP server with small patches; see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
-| `app/` | XcodeGen project (`project.yml`), the Swift app (`ClawTank/`) and XCTest (`ClawTankTests/`) |
+| `app/` | XcodeGen project (`project.yml`), the Swift app (`ClawRDP/`) and XCTest (`ClawRDPTests/`) |
 | `scripts/` | Signing, DMG packaging, release |
 | `tests/` | FreeRDP interop smoke test (run in CI on Linux) |
 | `spikes/` | Phase 0 experiments (virtual display) |

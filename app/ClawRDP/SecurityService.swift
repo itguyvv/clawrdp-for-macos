@@ -106,7 +106,7 @@ enum SecretStores {
     /// Keychain for Developer ID–signed builds, owner-only files for ad-hoc builds.
     static func `default`() -> SecretStore {
         isSignedWithTeamIdentifier()
-            ? KeychainStore(service: "dev.clawtank.ClawRDP")
+            ? KeychainStore(service: "dev.clawrdp.ClawRDP")
             : FileSecretStore(directory: FileSecretStore.defaultDirectory)
     }
 

@@ -1,29 +1,29 @@
 # Agent API and MCP server
 
-ClawTank can let AI agents running **on the same Mac** see the screen and use the keyboard and mouse. A typical use is a headless Mac mini that an agent drives. It's **off by default**.
+ClawRDP can let AI agents running **on the same Mac** see the screen and use the keyboard and mouse. A typical use is a headless Mac mini that an agent drives. It's **off by default**.
 
 ## Turn it on
 
-1. Go to **ClawTank → Settings → Agents** and turn on **Allow AI agents to control this Mac**.
-2. Type a name (for example `Claude Code`) and click **Create Token**. Copy the token: it's shown only once. ClawTank stores only its SHA-256 hash.
+1. Go to **ClawRDP → Settings → Agents** and turn on **Allow AI agents to control this Mac**.
+2. Type a name (for example `Claude Code`) and click **Create Token**. Copy the token: it's shown only once. ClawRDP stores only its SHA-256 hash.
 3. Connect your agent.
 
    **MCP (recommended).** The MCP server ships inside the app:
 
    ```sh
-   claude mcp add clawtank --env CLAWTANK_AGENT_TOKEN=ct_… -- \
-     "/Applications/ClawTank.app/Contents/MacOS/clawtank-mcp"
+   claude mcp add clawrdp --env CLAWRDP_AGENT_TOKEN=ct_… -- \
+     "/Applications/ClawRDP.app/Contents/MacOS/clawrdp-mcp"
    ```
 
-   Any MCP client works the same way: run that binary over stdio with `CLAWTANK_AGENT_TOKEN` set. If you changed the port, also set `CLAWTANK_AGENT_URL=http://127.0.0.1:<port>`.
+   Any MCP client works the same way: run that binary over stdio with `CLAWRDP_AGENT_TOKEN` set. If you changed the port, also set `CLAWRDP_AGENT_URL=http://127.0.0.1:<port>`.
 
-   **Claude Desktop.** Download `clawtank-mcp-<version>-arm64.mcpb` from [Releases](https://github.com/HMAKT99/ClawTank/releases) and double-click it. Claude Desktop asks for the token. The bundle contains the same `clawtank-mcp` as the app, so ClawTank itself must still be installed and running.
+   **Claude Desktop.** Download `clawrdp-mcp-<version>-arm64.mcpb` from [Releases](https://github.com/HMAKT99/ClawRDP/releases) and double-click it. Claude Desktop asks for the token. The bundle contains the same `clawrdp-mcp` as the app, so ClawRDP itself must still be installed and running.
 
-   **OpenClaw.** Install the skill from ClawHub with `clawhub install clawtank-mac` and give OpenClaw the token as `CLAWTANK_AGENT_TOKEN` (see the skill's setup). The skill's source is [`packaging/openclaw/clawtank-mac/SKILL.md`](../packaging/openclaw/clawtank-mac/SKILL.md).
+   **OpenClaw.** Install the skill from ClawHub with `clawhub install clawrdp-mac` and give OpenClaw the token as `CLAWRDP_AGENT_TOKEN` (see the skill's setup). The skill's source is [`packaging/openclaw/clawrdp-mac/SKILL.md`](../packaging/openclaw/clawrdp-mac/SKILL.md).
 
-   The server is also listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.HMAKT99/clawtank`.
+   The server is also listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.HMAKT99/clawrdp`.
 
-ClawTank needs Screen Recording (for screenshots) and Accessibility (for input). It already asks for both during setup.
+ClawRDP needs Screen Recording (for screenshots) and Accessibility (for input). It already asks for both during setup.
 
 ## What a person sees
 
@@ -54,7 +54,7 @@ For scripts. It listens on `127.0.0.1:3390` only. Every call except `/v1/health`
 |---|---|---|
 | `GET /v1/health` | | `{"ok": true, "version": "…"}` |
 | `GET /v1/displays` | | `{"displays": [{"id", "width", "height", "scale", "main", "virtual"}]}`. Width and height are in points. |
-| `GET /v1/screenshot` | `display`, `max_width`, `format=png\|jpeg` | An image. Headers `X-ClawTank-Display`, `-Width`, `-Height`, `-Points-Per-Pixel`. |
+| `GET /v1/screenshot` | `display`, `max_width`, `format=png\|jpeg` | An image. Headers `X-ClawRDP-Display`, `-Width`, `-Height`, `-Points-Per-Pixel`. |
 | `GET /v1/state` | | `{"cursor": {"display", "x", "y"}, "frontmost_app": {"name", "bundle_id", "pid", "window_title"}, "screen_locked"}` |
 | `POST /v1/input` | `{"actions": [ … ]}` (1–50), or a single action | `{"ok": true, "performed": n}` |
 | `POST /v1/apps/open` | `{"name": "TextEdit"}` | `{"ok": true, "app": "TextEdit"}` |
@@ -97,7 +97,7 @@ Errors are JSON `{"error": "…"}`:
 ## Security model
 
 - **Local only.** The listener binds 127.0.0.1, so other machines can't reach it. Remote agents should run on the Mac, or reach it via SSH.
-- **Per-agent tokens.** Each agent has its own 256-bit random token. Only hashes are stored, in `~/Library/Application Support/ClawTank/agents.json` (mode 0600). Revoke a token in Settings.
+- **Per-agent tokens.** Each agent has its own 256-bit random token. Only hashes are stored, in `~/Library/Application Support/ClawRDP/agents.json` (mode 0600). Revoke a token in Settings.
 - **Browsers are refused.** A browser can't call the API from a web page: requests with an `Origin` header, or with a `Host` that isn't loopback (DNS rebinding), are rejected before authentication.
 - **Brute force is throttled.** After 10 bad tokens in a minute, all requests get 429 for a minute.
 - **Any process running as your user could act like an agent if it had a token.** That's the same trust level as any app you've granted Accessibility. Keep tokens out of shared files and repos.

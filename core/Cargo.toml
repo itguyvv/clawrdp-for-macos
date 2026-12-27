@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["clawtank-core", "clawtank-mcp", "vendor/ironrdp-server"]
+members = ["clawrdp-core", "clawrdp-mcp", "vendor/ironrdp-server"]
 # Vendored upstream code is built but not linted or formatted as ours.
 exclude = ["vendor"]
 
@@ -8,7 +8,7 @@ exclude = ["vendor"]
 version = "0.9.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/clawtank/clawtank"
+repository = "https://github.com/clawrdp/clawrdp"
 rust-version = "1.88"
 
 # Temporary: ironrdp-server 0.13.0 + mouse-mapping fix from IronRDP master (ADR-017).

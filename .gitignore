@@ -1,7 +1,7 @@
 # Rust
 core/target/
 # Xcode (project is generated from app/project.yml)
-app/ClawTank.xcodeproj/
+app/ClawRDP.xcodeproj/
 app/build/
 xcuserdata/
 *.xcuserstate

@@ -43,7 +43,7 @@ final class VideoSession: @unchecked Sendable {
     private var capture: ScreenCapture?
     private let overlay = StatsOverlay()
     private var adaptive: AdaptiveBitrate?
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "video")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "video")
 
     let target: DisplayTarget
 
@@ -80,7 +80,7 @@ final class VideoSession: @unchecked Sendable {
     // Raw path state: newest unsent frame (guarded by `lock`), its serial submit queue, the
     // retry timer and the core's byte counter at start (for the stats readout).
     private var pendingRaw: CVPixelBuffer?
-    private let rawQueue = DispatchQueue(label: "dev.clawtank.rawvideo", qos: .userInteractive)
+    private let rawQueue = DispatchQueue(label: "dev.clawrdp.rawvideo", qos: .userInteractive)
     private var rawTimer: DispatchSourceTimer?
     private var coreBytesAtStart: UInt64 = 0
 

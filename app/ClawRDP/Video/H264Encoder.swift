@@ -48,7 +48,7 @@ final class H264Encoder: @unchecked Sendable {
     let settings: Settings
     private let session: VTCompressionSession
     private let output: @Sendable (EncodedFrame) -> Void
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "encode")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "encode")
 
     init(settings: Settings, output: @escaping @Sendable (EncodedFrame) -> Void) throws {
         precondition(settings.width % 16 == 0 && settings.height % 16 == 0, "coded size must be 16-aligned")

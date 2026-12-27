@@ -23,7 +23,7 @@ final class SessionMedia {
     private var audioGeneration = 0
     private var audioAttempt = 0
     private let localMute = LocalMute()
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "media")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "media")
 
     init(server: RdpServer, settings: AppSettings, fileServer: FileServer? = nil,
          onTransferStatus: @escaping (String?) -> Void = { _ in }) {

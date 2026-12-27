@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FreeRDP interoperability smoke test against the headless ClawTank test server.
+# FreeRDP interoperability smoke test against the headless ClawRDP test server.
 #
 # Usage: tests/freerdp-smoke.sh <path/to/testserver>
 # Needs FreeRDP 3 (xfreerdp3 / xfreerdp) and, for the full-session check, xvfb-run.

@@ -1,11 +1,11 @@
 # Security Policy
 
-ClawTank gives remote control of a Mac, so security bugs are our top priority.
+ClawRDP gives remote control of a Mac, so security bugs are our top priority.
 
 ## Reporting a vulnerability
 
-**Please don't open a public issue.** Report privately through [GitHub private vulnerability reporting](https://github.com/HMAKT99/ClawTank/security/advisories/new) (Security tab → *Report a vulnerability*). Include:
-- the ClawTank version and macOS version
+**Please don't open a public issue.** Report privately through [GitHub private vulnerability reporting](https://github.com/HMAKT99/ClawRDP/security/advisories/new) (Security tab → *Report a vulnerability*). Include:
+- the ClawRDP version and macOS version
 - the client used, if relevant
 - steps to reproduce, and the impact
 
@@ -35,14 +35,14 @@ Until 1.0, only the latest release gets security fixes.
 
 ## Out of scope
 
-- Weaknesses that come from the RDP protocol itself. For example, NTLM inside CredSSP can be attacked offline if an attacker captures a login exchange (ADR-003). This is why ClawTank is LAN-only by default and enforces a minimum password strength.
+- Weaknesses that come from the RDP protocol itself. For example, NTLM inside CredSSP can be attacked offline if an attacker captures a login exchange (ADR-003). This is why ClawRDP is LAN-only by default and enforces a minimum password strength.
 - Attacks that need an admin account or physical access on the host Mac.
 - The "Open Anyway" step for unsigned beta builds.
 
 ## Security defaults
 
 - TLS is always on and NLA is required.
-- ClawTank uses a dedicated password, separate from your macOS password.
+- ClawRDP uses a dedicated password, separate from your macOS password.
 - Only local-network addresses can connect by default, and repeated failed logins lock that address out.
 - There's a local audit log, and no telemetry.
 - The Agent API is off by default and listens only on loopback, with hashed tokens.

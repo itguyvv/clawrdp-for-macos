@@ -70,7 +70,7 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
     private var display: CGVirtualDisplay?
     let displayID: CGDirectDisplayID
     private var hiDPI: Bool
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "display")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "display")
 
     /// Largest framebuffer we allow (Display Control caps the client at 3840×2400).
     static let maxPixels = (width: 3840, height: 2400)
@@ -78,7 +78,7 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
     init(widthPixels: Int, heightPixels: Int, hiDPI: Bool) throws {
         let created: (CGVirtualDisplay, CGDirectDisplayID)? = autoreleasepool {
             let descriptor = CGVirtualDisplayDescriptor()
-            descriptor.queue = DispatchQueue(label: "dev.clawtank.virtual-display")
+            descriptor.queue = DispatchQueue(label: "dev.clawrdp.virtual-display")
             descriptor.name = "ClawRDP"
             descriptor.maxPixelsWide = UInt32(max(Self.maxPixels.width, widthPixels))
             descriptor.maxPixelsHigh = UInt32(max(Self.maxPixels.height, heightPixels))

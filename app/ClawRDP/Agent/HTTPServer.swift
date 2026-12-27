@@ -80,7 +80,7 @@ final class HTTPServer: @unchecked Sendable {
     typealias Handler = @Sendable (HTTPRequest) async -> HTTPResponse
 
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "dev.clawtank.agent-http")
+    private let queue = DispatchQueue(label: "dev.clawrdp.agent-http")
     private let handler: Handler
 
     /// Binds 127.0.0.1:`port` only; other machines can never reach it.

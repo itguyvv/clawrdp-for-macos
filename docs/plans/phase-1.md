@@ -1,11 +1,11 @@
 # Phase 1 — First connection
 
 ## Goals
-Run the IronRDP server inside ClawTank.app with TLS + NLA. A stock client (Windows App, FreeRDP) connects, authenticates, sees a static test frame, and disconnects cleanly. An integration test proves it in CI.
+Run the IronRDP server inside ClawRDP.app with TLS + NLA. A stock client (Windows App, FreeRDP) connects, authenticates, sees a static test frame, and disconnects cleanly. An integration test proves it in CI.
 
 ## Design
 
-### Rust (`core/clawtank-core`)
+### Rust (`core/clawrdp-core`)
 - `server.rs`: owns a tokio runtime on a dedicated thread and builds `RdpServer` with `with_hybrid` (TLS + CredSSP/NTLM). The fixed username/password are set with `set_credentials`. To stop, it sends `ServerEvent::Quit` and joins the thread.
 - `tls.rs`:
   - Generates a self-signed RSA-2048 identity with `rcgen` (aws-lc-rs backend, already in the dependency tree). RSA is the most compatible choice for stock clients.
@@ -26,7 +26,7 @@ Run the IronRDP server inside ClawTank.app with TLS + NLA. A stock client (Windo
 
 ### Swift (`app/`)
 - `SecurityService`:
-  - Loads or creates the TLS identity and the RDP password as Keychain generic-password items (service `dev.clawtank.ClawTank`).
+  - Loads or creates the TLS identity and the RDP password as Keychain generic-password items (service `dev.clawrdp.ClawRDP`).
   - For Phase 1 the password is generated randomly (20 chars). The menu shows it with a Copy button. Phase 5 onboarding replaces this with a user-chosen password.
   - The username is `NSUserName()`.
 - `ServerController` (`@MainActor`, `ObservableObject`): starts the server at launch on port 3389 and maps core events to UI state (status, connected clients).

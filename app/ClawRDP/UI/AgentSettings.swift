@@ -53,7 +53,7 @@ struct AgentSettings: View {
             }
             Section("Connect an MCP agent") {
                 Text("For Claude Code (other MCP clients: run the same binary over stdio with the token in "
-                     + "CLAWTANK_AGENT_TOKEN):").font(.callout)
+                     + "CLAWRDP_AGENT_TOKEN):").font(.callout)
                 Text(agents.setupCommand).font(.caption.monospaced()).textSelection(.enabled)
                 Button("Copy Command") {
                     ServerController.copyToPasteboard(agents.setupCommand.replacingOccurrences(

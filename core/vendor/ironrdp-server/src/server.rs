@@ -516,7 +516,7 @@ pub struct RdpServer {
     creds: Option<Credentials>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     /// Called once, after credentials and capabilities were accepted, just before the
-    /// interactive session loop starts (ClawTank patch: promote a session / replace the old one).
+    /// interactive session loop starts (ClawRDP patch: promote a session / replace the old one).
     authenticated_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     local_addr: Option<SocketAddr>,
     autodetect: Option<AutoDetectManager>,
@@ -554,7 +554,7 @@ pub enum ServerEvent {
     Egfx(EgfxServerMessage),
     /// Trigger an RTT measurement probe (requires auto-detect enabled).
     AutoDetectRttRequest,
-    /// ClawTank patch (IronRDP #2148, fixed on master with a timer): drive the clipboard
+    /// ClawRDP patch (IronRDP #2148, fixed on master with a timer): drive the clipboard
     /// channel's lock and file-transfer timeouts. The embedder sends this periodically.
     CliprdrDriveTimeouts,
 }
@@ -1347,7 +1347,7 @@ impl RdpServer {
                     }
                 },
                 ServerEvent::CliprdrDriveTimeouts => {
-                    // ClawTank patch (#2148): best-effort sweep; never fail the session over it.
+                    // ClawRDP patch (#2148): best-effort sweep; never fail the session over it.
                     let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
                         continue;
                     };
@@ -1476,11 +1476,11 @@ impl RdpServer {
         // TCP head-of-line blocking on the input path. Graphics stay on TCP until
         // the lossy/FEC channel lands (P4).
         //
-        // OPT-IN ONLY (CLAWTANK_RDP_UDP=1). Real-mstsc incident 2026-12-27: with the
+        // OPT-IN ONLY (CLAWRDP_RDP_UDP=1). Real-mstsc incident 2026-12-27: with the
         // request active, a client whose path can't carry UDP back (SNAT/NAS relay)
         // hung at a white frozen screen dialing the tunnel. Default OFF until the
         // interop is proven end-to-end on the user's actual network path.
-        if std::env::var("CLAWTANK_RDP_UDP").as_deref() == Ok("1") {
+        if std::env::var("CLAWRDP_RDP_UDP").as_deref() == Ok("1") {
             Self::send_multitransport_request(writer, message_channel_id, user_channel_id).await;
         }
 
@@ -1768,7 +1768,7 @@ impl RdpServer {
         let encoder = UpdateEncoder::new(desktop_size, surface_flags, update_codecs, self.opts.max_request_size)
             .context("failed to initialize update encoder")?;
 
-        // ClawTank patch: the client is authenticated and the session is about to start.
+        // ClawRDP patch: the client is authenticated and the session is about to start.
         // This is the point where a new connection may replace the previous active session.
         if let Some(handler) = &self.authenticated_handler {
             handler();

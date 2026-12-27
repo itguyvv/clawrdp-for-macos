@@ -32,7 +32,7 @@ jobs:
         run: make package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ClawTank-dmg
+          name: ClawRDP-dmg
           path: dist/*
 
   freerdp-interop:
@@ -50,11 +50,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y freerdp3-x11 xvfb
       - name: Build test server
         run: cd core && cargo build --example testserver
-      - name: Build clawtank-mcp and check it answers MCP introspection on Linux
+      - name: Build clawrdp-mcp and check it answers MCP introspection on Linux
         run: |
-          cd core && cargo build -p clawtank-mcp
+          cd core && cargo build -p clawrdp-mcp
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | target/debug/clawtank-mcp | grep -q '"tools":\['
+            | target/debug/clawrdp-mcp | grep -q '"tools":\['
       - name: FreeRDP smoke test
         run: tests/freerdp-smoke.sh core/target/debug/examples/testserver
 

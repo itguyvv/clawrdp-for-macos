@@ -37,7 +37,7 @@ final class DisplayService {
     private let physicalDisplays: () -> [CGDirectDisplayID]
     private let boundsOf: (CGDirectDisplayID) -> CGRect
     private(set) var virtualDisplay: VirtualDisplay?
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "display")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "display")
 
     init(provider: VirtualDisplayProvider,
          physicalDisplays: @escaping () -> [CGDirectDisplayID] = DisplayService.onlinePhysicalDisplays,

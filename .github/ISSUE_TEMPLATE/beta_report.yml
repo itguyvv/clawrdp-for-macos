@@ -5,7 +5,7 @@ labels: [beta-test]
 body:
   - type: markdown
     attributes:
-      value: Thank you for testing! Please follow [docs/beta-testing.md](https://github.com/HMAKT99/ClawTank/blob/main/docs/beta-testing.md). Passes are as useful as failures.
+      value: Thank you for testing! Please follow [docs/beta-testing.md](https://github.com/HMAKT99/ClawRDP/blob/main/docs/beta-testing.md). Passes are as useful as failures.
   - type: dropdown
     id: section
     attributes:

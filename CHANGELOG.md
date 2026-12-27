@@ -6,7 +6,7 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ### Fork note
 - This repository (`itguyvv/clawrdp-for-macos`) is a customized fork of
-  [HMAKT99/ClawTank](https://github.com/HMAKT99/ClawTank) (Apache-2.0), rebranded as
+  [HMAKT99/ClawRDP](https://github.com/HMAKT99/ClawRDP) (Apache-2.0), rebranded as
   **ClawRDP** and hardened for a headless Mac mini: hybrid ClearCodec + RemoteFX
   Progressive raw codec with a FreeRDP-byte-parity RLGR1 encoder, automatic 30–60 fps
   with congestion-safe adaptive bitrate, H.264 caps negotiation fixes, black-surface
@@ -18,7 +18,7 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 - Routine connection noise no longer counts toward failed-login lockout. A client's error handling counts only genuine credential rejections (for example a wrong password); TLS resets, protocol mismatches and aborted handshakes are ignored, so a valid password is not locked out by unrelated probes or mobile-client retries.
 - Only one RDP session is active at a time: a new connection replaces the current one only after it authenticates successfully. The old session (including one stuck mid-stream) is closed and announced as replaced before the new one is announced as connected. Concurrent handshakes are handled per connection; unauthenticated or failed candidates never disturb the active session.
 - Virtual-display sessions had no sound: creating or resizing the virtual display reconfigures the display topology and made ScreenCaptureKit stop the audio-only stream, which was never restarted. Audio capture now starts for the prepared session display, restarts when that display is prepared again, and retries on its own if the stream stops or fails.
-- Windows App / Microsoft Remote Desktop on **Android and iOS/iPadOS** disconnected with "protocol error" right after login ([HMAKT99/ClawTank#10](https://github.com/HMAKT99/ClawTank/issues/10)). These clients advertise the graphics pipeline with `AVC_DISABLED` (no H.264 decoder); IronRDP's negotiation dropped the flag, so ClawTank confirmed AVC and sent H.264. The flag is now kept, and such clients get a lossless raw-frame path instead: BGRA capture, changed 64×64 tiles only, sent as ClearCodec (ADR-025). Desktop clients still get H.264, unchanged.
+- Windows App / Microsoft Remote Desktop on **Android and iOS/iPadOS** disconnected with "protocol error" right after login ([HMAKT99/ClawRDP#10](https://github.com/HMAKT99/ClawRDP/issues/10)). These clients advertise the graphics pipeline with `AVC_DISABLED` (no H.264 decoder); IronRDP's negotiation dropped the flag, so ClawRDP confirmed AVC and sent H.264. The flag is now kept, and such clients get a lossless raw-frame path instead: BGRA capture, changed 64×64 tiles only, sent as ClearCodec (ADR-025). Desktop clients still get H.264, unchanged.
 
 ### Added
 - Clients without an H.264 decoder (`AVC_DISABLED`, e.g. Windows App on Android/iOS) now get a **hybrid raw codec** instead of ClearCodec only: 64×64 tiles with text or flat UI stay on lossless ClearCodec, while tiles that remain large after ClearCodec (photos, complex content, motion) are encoded as **RemoteFX Progressive** (MS-RDPRFX) in one merged stream per frame. This follows the same ClearCodec + Progressive split used by FreeRDP and mstsc. It includes a spec-compliant RLGR1 encoder (IronRDP 0.9.0's first-pass encoder had a Golomb-Rice update bug) and four quality tiers (`ultra`/`high`/`medium`/`low`, default `ultra`) driven by per-session acknowledgement latency, backpressure and dropped frames; the tier is exposed as `CtVideoStats.raw_tier`.
@@ -31,13 +31,13 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 - Failed-login lockout now allows 20 failures per IP within 5 minutes (previously 5) before blocking that IP for 5 minutes, leaving room for mistyped passwords and client handshake retries.
 
 ### MCP
-- The MCP server is packaged as an MCP Bundle (`clawtank-mcp-<version>-arm64.mcpb`) for one-click install in Claude Desktop, and listed in the MCP Registry as `io.github.HMAKT99/clawtank` (`server.json`). `make release` builds both.
-- OpenClaw skill `clawtank-mac` on ClawHub (`packaging/openclaw/clawtank-mac/SKILL.md`): screenshots, input, apps and virtual displays through the Agent API.
+- The MCP server is packaged as an MCP Bundle (`clawrdp-mcp-<version>-arm64.mcpb`) for one-click install in Claude Desktop, and listed in the MCP Registry as `io.github.HMAKT99/clawrdp` (`server.json`). `make release` builds both.
+- OpenClaw skill `clawrdp-mac` on ClawHub (`packaging/openclaw/clawrdp-mac/SKILL.md`): screenshots, input, apps and virtual displays through the Agent API.
 
 ### Documentation
-- README hero diagram (clients → Mac mini running ClawTank) in place of the demo-GIF placeholder, and a GitHub social preview image (`docs/media/*.svg` are the sources).
+- README hero diagram (clients → Mac mini running ClawRDP) in place of the demo-GIF placeholder, and a GitHub social preview image (`docs/media/*.svg` are the sources).
 - README: Mac to Mac use (a Mac mini or Mac Studio from a MacBook), a FAQ entry comparing it with macOS Screen Sharing, and a headless-Mac row in the comparison table.
-- README screenshots (Settings, connection guide), rendered from the app's views by an opt-in test (`TEST_RUNNER_CLAWTANK_SCREENSHOTS=<dir>`).
+- README screenshots (Settings, connection guide), rendered from the app's views by an opt-in test (`TEST_RUNNER_CLAWRDP_SCREENSHOTS=<dir>`).
 - CodeQL scanning for Rust and the workflows; CI actions pinned to commit SHAs.
 
 ### Dependencies
@@ -48,7 +48,7 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [0.9.0] - 2026-10-22
 
-First public beta. ClawTank is a native RDP server for macOS: connect from Windows App, `mstsc`, FreeRDP or any standard RDP client and get a hardware-accelerated desktop.
+First public beta. ClawRDP is a native RDP server for macOS: connect from Windows App, `mstsc`, FreeRDP or any standard RDP client and get a hardware-accelerated desktop.
 
 **Highlights**
 - H.264 (AVC420) over the RDP graphics pipeline: about 60 fps at under 10% CPU on Apple silicon.
@@ -66,22 +66,22 @@ First public beta. ClawTank is a native RDP server for macOS: connect from Windo
 
 **Documentation:** a beta testing guide (docs/beta-testing.md), issue forms for bug reports, beta test reports and feature requests, a rewritten architecture overview, a docs index, SUPPORT.md, an expanded CONTRIBUTING.md and security scope, a PR template and Dependabot configuration.
 
-**Security:** built with tokio 1.54.1, which fixes RUSTSEC-2026-0384 (a race in `tokio::time::Interval`; ClawTank doesn't use it directly).
+**Security:** built with tokio 1.54.1, which fixes RUSTSEC-2026-0384 (a race in `tokio::time::Interval`; ClawRDP doesn't use it directly).
 
 ### Phase 9 — Agent API and MCP (2026-10-21)
 - A local Agent API lets AI agents on the Mac take screenshots, click, type, press shortcuts, read the cursor and frontmost app, open apps, and create or remove virtual displays (docs/agent-api.md, ADR-023).
   - Off by default. Loopback only, with per-agent tokens (only hashes stored).
   - Browser requests are refused, and bad tokens are throttled.
-- `clawtank-mcp`, an MCP server over stdio bundled in the app, so Claude Code and other MCP clients can drive the Mac. Coordinates are in screenshot pixels.
+- `clawrdp-mcp`, an MCP server over stdio bundled in the app, so Claude Code and other MCP clients can drive the Mac. Coordinates are in screenshot pixels.
 - While an agent acts, a badge with Stop appears on every display, and the menu-bar icon and menu show it. Every agent request is in the connection log. A person using the Mac over RDP always wins: agent input is refused for 3 s after their input.
 - Settings → Agents: on/off, port, create and revoke tokens, and the MCP setup command.
 
 ### Phase 8 — Secure remote access (2026-10-21)
-- Remote access from anywhere via Tailscale, with no port forwarding and nothing exposed publicly (ADR-022). ClawTank detects Tailscale and shows the MagicDNS name or IP to connect to: "Copy Remote Address" in the menu, a new Settings → Remote Access tab with a guided flow, and a "From anywhere" tab in the connect guide.
+- Remote access from anywhere via Tailscale, with no port forwarding and nothing exposed publicly (ADR-022). ClawRDP detects Tailscale and shows the MagicDNS name or IP to connect to: "Copy Remote Address" in the menu, a new Settings → Remote Access tab with a guided flow, and a "From anywhere" tab in the connect guide.
 - Shows whether "Wake for network access" is on, and how to turn it on. New guide: docs/remote-access.md (Tailscale setup, Wake-on-LAN, why not port-forward).
 
 ### Phase 7 — Files and quality (2026-10-21)
-- Copy and paste files and folders both ways over the clipboard. Client → Mac lands in ~/Downloads/ClawTank and is put on the pasteboard for Finder; Mac → client serves Finder copies.
+- Copy and paste files and folders both ways over the clipboard. Client → Mac lands in ~/Downloads/ClawRDP and is put on the pasteboard for Finder; Mac → client serves Finder copies.
   - Paths are re-sanitized, and free disk space is checked first.
   - Measured live with a 1 GiB folder: 207 MB/s in, 244 MB/s out (loopback), with identical SHA-256.
 - IronRDP #2148 patched in the vendored server, so clipboard lock and file timeouts are now driven.
@@ -91,13 +91,13 @@ First public beta. ClawTank is a native RDP server for macOS: connect from Windo
 - CI: the FreeRDP smoke test now stops the client process itself.
 
 ### Phase 6 — Audio and clipboard (2026-10-21)
-- System audio goes to the client over RDPSND: 16-bit PCM stereo at 48 or 44.1 kHz, captured with ScreenCaptureKit, excluding ClawTank's own sound. Silence isn't sent, and there's an optional local mute during sessions.
+- System audio goes to the client over RDPSND: 16-bit PCM stereo at 48 or 44.1 kHz, captured with ScreenCaptureKit, excluding ClawRDP's own sound. Silence isn't sent, and there's an optional local mute during sessions.
 - Two-way clipboard over CLIPRDR: plain text (UTF-16, CRLF), Rich Text Format, HTML (CF_HTML) and images (PNG and CF_DIB). The client's formats are fetched in full when it copies, then written to the pasteboard together, with no echo loops.
 - Settings toggles for audio, local mute and clipboard.
 - Tests: Rust end-to-end audio and clipboard in both directions; Swift conversion tests. Live: system audio reaches the client; silence measures 0 kbit/s.
 
 ### Phase 5 — Polished app (2026-10-21)
-- First-run setup window: what ClawTank does, Screen Recording and Accessibility (detected live), choosing a password, and how to connect from Windows, Mac, iPad/iPhone and Linux.
+- First-run setup window: what ClawRDP does, Screen Recording and Accessibility (detected live), choosing a password, and how to connect from Windows, Mac, iPad/iPhone and Linux.
 - Menu shows the connected client (address, since when, display, live stats) with Disconnect, plus Start/Stop sharing, Settings, Connection Log, Setup Guide and Export Diagnostics.
 - Settings:
   - start at login; keep awake while connected (default on)
@@ -151,7 +151,7 @@ First public beta. ClawTank is a native RDP server for macOS: connect from Windo
 ### Phase 1 — First connection (2026-10-21)
 - RDP server in the app: TLS + NLA (CredSSP/NTLM) on port 3389, LAN-only peer filter, and a static colour-bar test frame sized to the client's desktop.
 - TLS identity: self-signed RSA-2048 generated in Rust (rcgen + aws-lc-rs), persisted (see below), and its SHA-256 fingerprint shown in the menu. The NLA password is randomly generated and persisted the same way.
-- Menu shows status, address, username, Copy Password, fingerprint, Start/Stop. Core logs go to the unified log (`dev.clawtank.ClawTank`, category `core`).
+- Menu shows status, address, username, Copy Password, fingerprint, Start/Stop. Core logs go to the unified log (`dev.clawrdp.ClawRDP`, category `core`).
 - FFI: `ct_server_start/stop/port`, `ct_generate_tls_identity`, `ct_tls_fingerprint_sha256`, `ct_set_log_callback`, buffer/string free.
 - Tests:
   - Rust end-to-end NLA connect with IronRDP's client: verifies the decoded frame, wrong-password refusal, and stop releasing the port.
@@ -164,4 +164,4 @@ First public beta. ClawTank is a native RDP server for macOS: connect from Windo
 ### Phase 0 — Research and foundations (2026-10-21)
 - Research: IronRDP server/EGFX/channel maturity (`docs/research/ironrdp.md`) and a CGVirtualDisplay spike (`docs/research/virtual-display.md`).
 - ADR-001…008 in `docs/decisions.md`: Rust + Swift, C ABI via cbindgen, app password for NLA, isolated private virtual-display API, macOS 14 minimum, XcodeGen, host-arch builds, audited acceptance of RUSTSEC-2023-0071 (MSRV raised to Rust 1.88 for the `time` fix).
-- Scaffold: `clawtank-core` Rust staticlib (pins `ironrdp-server =0.13.0`), SwiftUI menu-bar app linked to it, Makefile (`build`/`test`/`lint`/`package`), GitHub Actions CI, licenses and community docs.
+- Scaffold: `clawrdp-core` Rust staticlib (pins `ironrdp-server =0.13.0`), SwiftUI menu-bar app linked to it, Makefile (`build`/`test`/`lint`/`package`), GitHub Actions CI, licenses and community docs.

@@ -293,7 +293,7 @@ impl RdpServerBuilder<BuilderDone> {
     }
 
     /// Called once after authentication and capability negotiation succeed, just before
-    /// the interactive session loop starts (ClawTank patch).
+    /// the interactive session loop starts (ClawRDP patch).
     pub fn with_authenticated_handler(mut self, handler: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         self.state.authenticated_handler = handler;
         self

@@ -12,7 +12,7 @@ A fresh Mac goes from DMG to first connection in under 2 minutes by following on
 - **Change the password live:** `ct_server_set_credentials` goes through `ServerEvent::SetCredentials`, with no restart.
 
 ### App services (Swift)
-- **`AuditLog`:** JSON lines in `~/Library/Application Support/ClawTank/audit.log` with time, peer IP, user and outcome. It covers connected, disconnected, failed login, refused (with reason) and locked out. Rotates at 1 MB. Never stores secrets.
+- **`AuditLog`:** JSON lines in `~/Library/Application Support/ClawRDP/audit.log` with time, peer IP, user and outcome. It covers connected, disconnected, failed login, refused (with reason) and locked out. Rotates at 1 MB. Never stores secrets.
 - **`PowerAssertions`:** while a client is connected, prevents idle system and display sleep (`IOPMAssertionCreateWithName`). Optional setting, default on.
 - **`LoginItem`:** `SMAppService.mainApp` register/unregister with live status.
 - **`AppSettings`:** a UserDefaults-backed model:

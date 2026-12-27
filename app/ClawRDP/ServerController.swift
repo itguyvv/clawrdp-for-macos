@@ -78,7 +78,7 @@ final class ServerController: ObservableObject {
     /// Answers file-contents requests on its own queue, straight from the core's thread.
     private let fileServer = FileServer()
     private var subscriptions: Set<AnyCancellable> = []
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "server")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "server")
 
     /// RDP input marks a person as active; the Agent API yields to them (ADR-023).
     let humanActivity: HumanActivity

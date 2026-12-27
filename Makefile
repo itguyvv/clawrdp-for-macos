@@ -1,9 +1,9 @@
-# ClawTank build entry points. See README.md → "Building".
+# ClawRDP build entry points. See README.md → "Building".
 SHELL := /bin/bash
 ARCH  ?= $(shell uname -m)
 CONFIG ?= Release
 DERIVED := app/build
-APP := $(DERIVED)/Build/Products/$(CONFIG)/ClawTank.app
+APP := $(DERIVED)/Build/Products/$(CONFIG)/ClawRDP.app
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
 
 .PHONY: build core app project test test-core test-app lint audit package release clean spike-vd dev-signing bench
@@ -17,14 +17,14 @@ project: ## Generate the Xcode project from app/project.yml
 	cd app && xcodegen generate --quiet
 
 app: core project
-	xcodebuild -project app/ClawTank.xcodeproj -scheme ClawTank -configuration $(CONFIG) \
+	xcodebuild -project app/ClawRDP.xcodeproj -scheme ClawRDP -configuration $(CONFIG) \
 		-derivedDataPath $(DERIVED) -destination "platform=macOS,arch=$(ARCH)" ARCHS=$(ARCH) -quiet build
-	@if [ -z "$(RELEASE)" ] && [ -f "$$HOME/Library/Keychains/clawtank-dev.keychain-db" ]; then \
+	@if [ -z "$(RELEASE)" ] && [ -f "$$HOME/Library/Keychains/clawrdp-dev.keychain-db" ]; then \
 		scripts/dev-signing.sh sign "$(APP)"; \
 	elif [ -z "$(RELEASE)" ]; then echo "note: ad-hoc signed (run 'make dev-signing' to keep permissions across rebuilds)"; fi
 	@echo "Built $(APP)"
 
-dev-signing: ## One-time: create the local "ClawTank Dev" signing identity (ADR-015)
+dev-signing: ## One-time: create the local "ClawRDP Dev" signing identity (ADR-015)
 	scripts/dev-signing.sh setup
 
 test: test-core test-app ## Run all unit tests
@@ -37,14 +37,14 @@ RESULTS := $(DERIVED)/TestResults.xcresult
 
 test-app: core project
 	rm -rf $(RESULTS) $(DERIVED)/Logs/Test
-	xcodebuild -resultBundlePath $(RESULTS) -project app/ClawTank.xcodeproj -scheme ClawTank -configuration Debug \
+	xcodebuild -resultBundlePath $(RESULTS) -project app/ClawRDP.xcodeproj -scheme ClawRDP -configuration Debug \
 		-derivedDataPath $(DERIVED) -destination "platform=macOS,arch=$(ARCH)" ARCHS=$(ARCH) -quiet test
 
 bench: core project ## Encoder benchmark (2560x1600 @ 60 fps): latency, bitrate, fps
 	rm -rf $(RESULTS) $(DERIVED)/Logs/Test
-	TEST_RUNNER_CLAWTANK_BENCH=1 xcodebuild -resultBundlePath $(RESULTS) -project app/ClawTank.xcodeproj -scheme ClawTank -configuration Debug \
+	TEST_RUNNER_CLAWRDP_BENCH=1 xcodebuild -resultBundlePath $(RESULTS) -project app/ClawRDP.xcodeproj -scheme ClawRDP -configuration Debug \
 		-derivedDataPath $(DERIVED) -destination "platform=macOS,arch=$(ARCH)" ARCHS=$(ARCH) \
-		-only-testing:ClawTankTests/EncoderBenchmarkTests test 2>&1 | grep -E "BENCH|error|TEST (SUCCEEDED|FAILED)"
+		-only-testing:ClawRDPTests/EncoderBenchmarkTests test 2>&1 | grep -E "BENCH|error|TEST (SUCCEEDED|FAILED)"
 
 lint: ## clippy, rustfmt, swiftlint
 	cd core && cargo clippy --all-targets -- -D warnings
@@ -55,14 +55,14 @@ audit: ## RustSec advisory check
 	cd core && cargo audit
 
 package: build ## Unsigned (ad-hoc) DMG in dist/
-	scripts/package-dmg.sh "$(APP)" "dist/ClawTank-$(VERSION).dmg"
+	scripts/package-dmg.sh "$(APP)" "dist/ClawRDP-$(VERSION).dmg"
 
 # Release builds are ad-hoc signed (never with the local dev identity) unless Developer ID
 # credentials are set; see scripts/release.sh and docs/releasing.md.
 # Built in its own folder so it never replaces the dev-signed app that holds your TCC grants.
 release: ## Versioned DMG + SHA256SUMS + release notes in dist/
 	$(MAKE) app RELEASE=1 DERIVED=build/release
-	scripts/release.sh "$(VERSION)" "build/release/Build/Products/$(CONFIG)/ClawTank.app"
+	scripts/release.sh "$(VERSION)" "build/release/Build/Products/$(CONFIG)/ClawRDP.app"
 
 spike-vd: ## Phase 0 virtual-display spike (needs Screen Recording permission)
 	mkdir -p build && swiftc -O -import-objc-header spikes/virtual-display/CGVirtualDisplay.h \
@@ -71,4 +71,4 @@ spike-vd: ## Phase 0 virtual-display spike (needs Screen Recording permission)
 
 clean:
 	cd core && cargo clean
-	rm -rf $(DERIVED) app/ClawTank.xcodeproj dist build
+	rm -rf $(DERIVED) app/ClawRDP.xcodeproj dist build

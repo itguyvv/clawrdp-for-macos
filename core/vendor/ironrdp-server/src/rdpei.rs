@@ -1,6 +1,6 @@
 //! MS-RDPEI (Input Virtual Channel Extension) touch input server.
 //!
-//! ClawTank patch: implements the touch subset of [MS-RDPEI] needed by the Windows App
+//! ClawRDP patch: implements the touch subset of [MS-RDPEI] needed by the Windows App
 //! (Android/iOS) touch clients. The server advertises an RDPEI V200 endpoint on the
 //! `Microsoft::Windows::RDS::Input` dynamic virtual channel; when the channel opens it sends
 //! `SC_READY`, and decodes incoming `CS_READY`, `TOUCH` and `DISMISS_HOVERING_TOUCH_CONTACT`

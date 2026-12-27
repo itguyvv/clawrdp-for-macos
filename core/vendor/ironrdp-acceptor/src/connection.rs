@@ -930,7 +930,7 @@ fn create_gcc_blocks(
         // Incident 2026-12-27: advertising SOFT_SYNC_TCP_TO_UDP plus a Multitransport
         // Request froze real mstsc clients whose network path can't carry UDP back
         // (SNAT/NAS relay): white screen, frozen window. Re-enable together with
-        // send_multitransport_request (gated on CLAWTANK_RDP_UDP=1) only after the
+        // send_multitransport_request (gated on CLAWRDP_RDP_UDP=1) only after the
         // interop is proven on the target network path.
         multi_transport_channel: None,
     }

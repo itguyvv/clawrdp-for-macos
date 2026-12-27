@@ -26,7 +26,7 @@ final class ClipboardService {
     /// Progress text for the menu (nil when idle).
     var onTransferStatus: (String?) -> Void = { _ in }
     static let fileListName = "FileGroupDescriptorW"
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "clipboard")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "clipboard")
 
     private let fileServer: FileServer?
 

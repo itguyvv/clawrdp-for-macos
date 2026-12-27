@@ -1,11 +1,11 @@
-// Thin Swift wrapper over the Rust core's C ABI (core/include/clawtank_core.h).
+// Thin Swift wrapper over the Rust core's C ABI (core/include/clawrdp_core.h).
 // All calls into Rust go through this file so the FFI surface stays in one place.
 
 import ClawRDPCore
 import Foundation
 import os
 
-private let coreLog = Logger(subsystem: "dev.clawtank.ClawRDP", category: "core")
+private let coreLog = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "core")
 
 final class CoreBridge: Sendable {
     static let shared = CoreBridge()

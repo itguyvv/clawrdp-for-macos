@@ -5,7 +5,7 @@ import ApplicationServices
 import Foundation
 
 final class InputPipeline: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "dev.clawtank.input", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "dev.clawrdp.input", qos: .userInteractive)
     private let injector: InputInjector
     private var trusted = false
     private var lastTrustCheck = 0.0

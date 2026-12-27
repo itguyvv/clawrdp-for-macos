@@ -3,7 +3,7 @@
 #
 # macOS ties Screen Recording / Accessibility grants to an app's code signature. Ad-hoc
 # signatures change on every build, so grants would be lost after each rebuild. This creates
-# a self-signed "ClawTank Dev" identity in a *separate* keychain with its own random password
+# a self-signed "ClawRDP Dev" identity in a *separate* keychain with its own random password
 # (your login keychain is never touched or unlocked), and signs the app with it.
 #
 #   scripts/dev-signing.sh setup          # idempotent; creates the keychain + identity
@@ -13,8 +13,8 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 state="$repo/build/dev-signing"
-keychain="$HOME/Library/Keychains/clawtank-dev.keychain-db"
-name="ClawTank Dev"
+keychain="$HOME/Library/Keychains/clawrdp-dev.keychain-db"
+name="ClawRDP Dev"
 
 password() { cat "$state/keychain-password"; }
 
@@ -54,7 +54,7 @@ setup() {
     security import "$tmp/cert.pem" -k "$keychain" -t cert -f openssl >/dev/null
     # Let codesign use the key without a GUI prompt.
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(password)" "$keychain" >/dev/null
-    cp "$tmp/cert.pem" "$state/ClawTankDev.cer.pem"
+    cp "$tmp/cert.pem" "$state/ClawRDPDev.cer.pem"
 
     [[ -n "$(identity_hash)" ]] || { echo "error: identity not found after import" >&2; exit 1; }
     echo "created dev signing identity: $name ($(identity_hash)) in $keychain"
@@ -75,7 +75,7 @@ sign() {
     trap "security list-keychains -d user -s $(printf '%q ' "${original[@]}")" RETURN
     security list-keychains -d user -s "${original[@]}" "$keychain"
     # Nested executables first (the MCP shim), then the app that seals them.
-    local helper="$app/Contents/MacOS/clawtank-mcp"
+    local helper="$app/Contents/MacOS/clawrdp-mcp"
     if [[ -f "$helper" ]]; then
         codesign --force --sign "$(identity_hash)" --keychain "$keychain" \
             --options runtime --timestamp=none "$helper"

@@ -1,32 +1,32 @@
 {
   "manifest_version": "0.3",
-  "name": "clawtank",
-  "display_name": "ClawTank",
+  "name": "clawrdp",
+  "display_name": "ClawRDP",
   "version": "0.0.0",
   "description": "Let agents see and drive your Mac: screenshots, clicks, typing, key combos, opening apps and headless virtual displays.",
-  "long_description": "Connects to the Agent API of the ClawTank app running on this Mac. Install ClawTank from https://github.com/HMAKT99/ClawTank/releases, turn on **Settings → Agents**, create a token and paste it here.\n\nThe API listens on 127.0.0.1 only. Each agent gets its own token, every action is written to an audit log, an on-screen badge with a **Stop** button shows while an agent is in control, and agent input pauses whenever a person uses the Mac.",
+  "long_description": "Connects to the Agent API of the ClawRDP app running on this Mac. Install ClawRDP from https://github.com/HMAKT99/ClawRDP/releases, turn on **Settings → Agents**, create a token and paste it here.\n\nThe API listens on 127.0.0.1 only. Each agent gets its own token, every action is written to an audit log, an on-screen badge with a **Stop** button shows while an agent is in control, and agent input pauses whenever a person uses the Mac.",
   "author": {
     "name": "Arun Kumar Thiagarajan",
     "url": "https://github.com/HMAKT99"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/HMAKT99/ClawTank"
+    "url": "https://github.com/HMAKT99/ClawRDP"
   },
-  "homepage": "https://github.com/HMAKT99/ClawTank",
-  "documentation": "https://github.com/HMAKT99/ClawTank/blob/main/docs/agent-api.md",
-  "support": "https://github.com/HMAKT99/ClawTank/issues",
+  "homepage": "https://github.com/HMAKT99/ClawRDP",
+  "documentation": "https://github.com/HMAKT99/ClawRDP/blob/main/docs/agent-api.md",
+  "support": "https://github.com/HMAKT99/ClawRDP/issues",
   "license": "Apache-2.0",
   "keywords": ["macos", "computer-use", "automation", "screenshot", "virtual-display", "rdp"],
   "server": {
     "type": "binary",
-    "entry_point": "server/clawtank-mcp",
+    "entry_point": "server/clawrdp-mcp",
     "mcp_config": {
-      "command": "${__dirname}/server/clawtank-mcp",
+      "command": "${__dirname}/server/clawrdp-mcp",
       "args": [],
       "env": {
-        "CLAWTANK_AGENT_TOKEN": "${user_config.agent_token}",
-        "CLAWTANK_AGENT_URL": "${user_config.agent_url}"
+        "CLAWRDP_AGENT_TOKEN": "${user_config.agent_token}",
+        "CLAWRDP_AGENT_URL": "${user_config.agent_url}"
       }
     }
   },
@@ -51,14 +51,14 @@
     "agent_token": {
       "type": "string",
       "title": "Agent token",
-      "description": "Create one in ClawTank → Settings → Agents (starts with ct_).",
+      "description": "Create one in ClawRDP → Settings → Agents (starts with ct_).",
       "sensitive": true,
       "required": true
     },
     "agent_url": {
       "type": "string",
       "title": "Agent API address",
-      "description": "Change only if you changed the Agent API port in ClawTank.",
+      "description": "Change only if you changed the Agent API port in ClawRDP.",
       "default": "http://127.0.0.1:3390",
       "required": false
     }

@@ -37,7 +37,7 @@ pub enum MouseEvent {
     Button5Pressed,
     Button5Released,
     VerticalScroll { value: i16 },
-    /// ClawTank patch: horizontal wheel (PTRFLAGS_HWHEEL), as on IronRDP master.
+    /// ClawRDP patch: horizontal wheel (PTRFLAGS_HWHEEL), as on IronRDP master.
     HorizontalScroll { value: i16 },
     Scroll { x: i32, y: i32 },
     RelMove { x: i32, y: i32 },
@@ -163,7 +163,7 @@ impl From<SyncToggleFlags> for KeyboardEvent {
 }
 
 impl From<MousePdu> for MouseEvent {
-    // ClawTank patch (mirrors IronRDP master): wheel flags first (MS-RDPBCGR 2.2.8.1.2.2.3,
+    // ClawRDP patch (mirrors IronRDP master): wheel flags first (MS-RDPBCGR 2.2.8.1.2.2.3,
     // PTRFLAGS_WHEEL takes precedence over PTRFLAGS_HWHEEL), then left/right/middle buttons.
     // 0.13.0 ignored HWHEEL and the middle button, turning both into moves.
     fn from(value: MousePdu) -> Self {
@@ -192,7 +192,7 @@ impl From<MousePdu> for MouseEvent {
 }
 
 impl From<MouseXPdu> for MouseEvent {
-    // ClawTank patch (mirrors IronRDP master): PTRXFLAGS_BUTTON1/2 are the extended X1/X2
+    // ClawRDP patch (mirrors IronRDP master): PTRXFLAGS_BUTTON1/2 are the extended X1/X2
     // ("button 4/5", MS-RDPBCGR 2.2.8.1.2.2.4), not left/right as 0.13.0 mapped them.
     fn from(value: MouseXPdu) -> Self {
         let pressed = value.flags.contains(PointerXFlags::DOWN);

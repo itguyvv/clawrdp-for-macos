@@ -33,7 +33,7 @@ final class AgentService: ObservableObject {
     private var lastActionAt = Date.distantPast
     private var subscriptions: Set<AnyCancellable> = []
     private lazy var indicator = AgentIndicator { [weak self] in self?.stopAgents() }
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "agent")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "agent")
 
     init(settings: AppSettings, audit: AuditLog, human: HumanActivity, store: AgentTokenStore = AgentTokenStore()) {
         self.settings = settings
@@ -55,8 +55,8 @@ final class AgentService: ObservableObject {
 
     var setupCommand: String {
         let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/clawrdp-mcp").path
-        let url = settings.agentPort == 3390 ? "" : " --env CLAWTANK_AGENT_URL=http://127.0.0.1:\(settings.agentPort)"
-        return "claude mcp add clawtank --env CLAWTANK_AGENT_TOKEN=<token>\(url) -- \"\(binary)\""
+        let url = settings.agentPort == 3390 ? "" : " --env CLAWRDP_AGENT_URL=http://127.0.0.1:\(settings.agentPort)"
+        return "claude mcp add clawrdp --env CLAWRDP_AGENT_TOKEN=<token>\(url) -- \"\(binary)\""
     }
 
     func createToken(name: String) -> String {

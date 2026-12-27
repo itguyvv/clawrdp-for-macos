@@ -1,6 +1,6 @@
-# ClawTank documentation
+# ClawRDP documentation
 
-## Using ClawTank
+## Using ClawRDP
 | Guide | What it covers |
 |---|---|
 | [README](../README.md) | Install, connect from each client, FAQ, troubleshooting |
@@ -16,7 +16,7 @@
 | [Research: IronRDP](research/ironrdp.md) | IronRDP server capabilities and gaps |
 | [Research: virtual displays](research/virtual-display.md) | The `CGVirtualDisplay` spike and its findings |
 
-## Working on ClawTank
+## Working on ClawRDP
 | Document | What it covers |
 |---|---|
 | [Contributing](../CONTRIBUTING.md) | Development setup, conventions, the clean-room rule, pull requests |

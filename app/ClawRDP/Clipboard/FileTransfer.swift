@@ -72,7 +72,7 @@ struct LocalFileList {
 /// Serves the client's file-contents requests off the main thread (they arrive on the core's
 /// thread at high rate during a copy), keeping the current file open between chunks.
 final class FileServer: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "dev.clawtank.files", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "dev.clawrdp.files", qos: .userInitiated)
     private let lock = NSLock()
     private var list: LocalFileList?
     private var open: (index: Int, handle: FileHandle)?
@@ -154,7 +154,7 @@ final class FileReceiver {
     private var stream: UInt32 = 0
     private var done: UInt64 = 0
     private let total: UInt64
-    private let log = Logger(subsystem: "dev.clawtank.ClawRDP", category: "files")
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "files")
 
     init?(server: RdpServer, files: [RdpServer.RemoteFile], downloads: URL,
           onStatus: @escaping (String?) -> Void, onFinished: @escaping ([URL]) -> Void) {

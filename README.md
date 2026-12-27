@@ -4,7 +4,7 @@
 RDP client and get a hardware-accelerated macOS desktop: crisp lossless UI, smooth video,
 touch input and system audio.
 
-> ClawRDP is a customized fork of [ClawTank](https://github.com/HMAKT99/ClawTank)
+> ClawRDP is a customized fork of [ClawRDP](https://github.com/HMAKT99/ClawRDP)
 > by [HMAKT99](https://github.com/HMAKT99) (Apache-2.0), rebuilt for a Mac mini headless
 > setup with the streaming pipeline below.
 
@@ -51,7 +51,7 @@ Requirements: macOS with Command Line Tools (Swift 6 compiler + SDK), Rust (any 
 stable). The script assembles and signs the app in one shot.
 
 ```bash
-cargo test --offline --release -p clawtank-core   # core test suite
+cargo test --offline --release -p clawrdp-core   # core test suite
 ```
 
 ## Running
@@ -69,7 +69,7 @@ Settings (menu bar): display mode (virtual/physical), frame rate
 
 ## Attribution
 
-Based on [ClawTank](https://github.com/HMAKT99/ClawTank) (Apache-2.0) © HMAKT99 and
+Based on [ClawRDP](https://github.com/HMAKT99/ClawRDP) (Apache-2.0) © HMAKT99 and
 contributors — see [CHANGELOG.md](CHANGELOG.md) and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full third-party stack
 (FreeRDP-derived codec references, IronRDP, and more). The RLGR1 entropy coder in the
