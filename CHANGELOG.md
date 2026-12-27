@@ -10,7 +10,7 @@ wizard and an optional reliable UDP transport.
 
 ### Fork note
 - This repository (`itguyvv/clawrdp-for-macos`) is a customized fork of
-  [HMAKT99/ClawRDP](https://github.com/HMAKT99/ClawRDP) (Apache-2.0), rebranded as
+  [HMAKT99/ClawTank](https://github.com/HMAKT99/ClawTank) (Apache-2.0), rebranded as
   **ClawRDP** and hardened for a headless Mac mini: hybrid ClearCodec + RemoteFX
   Progressive raw codec with a FreeRDP-byte-parity RLGR1 encoder, automatic 30–60 fps
   with congestion-safe adaptive bitrate, H.264 caps negotiation fixes, black-surface
@@ -48,7 +48,7 @@ wizard and an optional reliable UDP transport.
 - Routine connection noise no longer counts toward failed-login lockout. A client's error handling counts only genuine credential rejections (for example a wrong password); TLS resets, protocol mismatches and aborted handshakes are ignored, so a valid password is not locked out by unrelated probes or mobile-client retries.
 - Only one RDP session is active at a time: a new connection replaces the current one only after it authenticates successfully. The old session (including one stuck mid-stream) is closed and announced as replaced before the new one is announced as connected. Concurrent handshakes are handled per connection; unauthenticated or failed candidates never disturb the active session.
 - Virtual-display sessions had no sound: creating or resizing the virtual display reconfigures the display topology and made ScreenCaptureKit stop the audio-only stream, which was never restarted. Audio capture now starts for the prepared session display, restarts when that display is prepared again, and retries on its own if the stream stops or fails.
-- Windows App / Microsoft Remote Desktop on **Android and iOS/iPadOS** disconnected with "protocol error" right after login ([HMAKT99/ClawRDP#10](https://github.com/HMAKT99/ClawRDP/issues/10)). These clients advertise the graphics pipeline with `AVC_DISABLED` (no H.264 decoder); IronRDP's negotiation dropped the flag, so ClawRDP confirmed AVC and sent H.264. The flag is now kept, and such clients get a lossless raw-frame path instead: BGRA capture, changed 64×64 tiles only, sent as ClearCodec (ADR-025). Desktop clients still get H.264, unchanged.
+- Windows App / Microsoft Remote Desktop on **Android and iOS/iPadOS** disconnected with "protocol error" right after login ([HMAKT99/ClawTank#10](https://github.com/HMAKT99/ClawTank/issues/10)). These clients advertise the graphics pipeline with `AVC_DISABLED` (no H.264 decoder); IronRDP's negotiation dropped the flag, so ClawRDP confirmed AVC and sent H.264. The flag is now kept, and such clients get a lossless raw-frame path instead: BGRA capture, changed 64×64 tiles only, sent as ClearCodec (ADR-025). Desktop clients still get H.264, unchanged.
 
 ### Added
 - Clients without an H.264 decoder (`AVC_DISABLED`, e.g. Windows App on Android/iOS) now get a **hybrid raw codec** instead of ClearCodec only: 64×64 tiles with text or flat UI stay on lossless ClearCodec, while tiles that remain large after ClearCodec (photos, complex content, motion) are encoded as **RemoteFX Progressive** (MS-RDPRFX) in one merged stream per frame. This follows the same ClearCodec + Progressive split used by FreeRDP and mstsc. It includes a spec-compliant RLGR1 encoder (IronRDP 0.9.0's first-pass encoder had a Golomb-Rice update bug) and four quality tiers (`ultra`/`high`/`medium`/`low`, default `ultra`) driven by per-session acknowledgement latency, backpressure and dropped frames; the tier is exposed as `CtVideoStats.raw_tier`.

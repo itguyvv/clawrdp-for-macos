@@ -50,7 +50,7 @@ src, dst, version, name, sha = sys.argv[1:]
 s = json.load(open(src))
 s["version"] = version
 pkg = s["packages"][0]
-pkg["identifier"] = f"https://github.com/HMAKT99/ClawRDP/releases/download/v{version}/{name}"
+pkg["identifier"] = f"https://github.com/itguyvv/clawrdp-for-macos/releases/download/v{version}/{name}"
 pkg["fileSha256"] = sha
 json.dump(s, open(dst, "w"), indent=2, ensure_ascii=False)
 open(dst, "a").write("\n")

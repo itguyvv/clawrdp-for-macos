@@ -2,6 +2,7 @@
 
 | Component | Use | License |
 |---|---|---|
+| [ClawTank](https://github.com/HMAKT99/ClawTank) by HMAKT99 and contributors | **Upstream of this fork** — the macOS RDP server codebase ClawRDP derives from | Apache-2.0 |
 | [IronRDP](https://github.com/Devolutions/IronRDP) (`ironrdp-*` crates) | RDP protocol core | Apache-2.0 OR MIT |
 | IronRDP `ironrdp-server` 0.13.0, vendored in `core/vendor/` with two fixes from IronRDP master (ADR-017) | RDP server | Apache-2.0 OR MIT |
 | [cbindgen](https://github.com/mozilla/cbindgen) | Build-time C header generation | MPL-2.0 (build tool only; not distributed) |

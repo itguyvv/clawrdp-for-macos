@@ -4,18 +4,18 @@
   "display_name": "ClawRDP",
   "version": "0.0.0",
   "description": "Let agents see and drive your Mac: screenshots, clicks, typing, key combos, opening apps and headless virtual displays.",
-  "long_description": "Connects to the Agent API of the ClawRDP app running on this Mac. Install ClawRDP from https://github.com/HMAKT99/ClawRDP/releases, turn on **Settings → Agents**, create a token and paste it here.\n\nThe API listens on 127.0.0.1 only. Each agent gets its own token, every action is written to an audit log, an on-screen badge with a **Stop** button shows while an agent is in control, and agent input pauses whenever a person uses the Mac.",
+  "long_description": "Connects to the Agent API of the ClawRDP app running on this Mac. Install ClawRDP from https://github.com/itguyvv/clawrdp-for-macos/releases, turn on **Settings → Agents**, create a token and paste it here.\n\nThe API listens on 127.0.0.1 only. Each agent gets its own token, every action is written to an audit log, an on-screen badge with a **Stop** button shows while an agent is in control, and agent input pauses whenever a person uses the Mac.",
   "author": {
     "name": "Arun Kumar Thiagarajan",
     "url": "https://github.com/HMAKT99"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/HMAKT99/ClawRDP"
+    "url": "https://github.com/itguyvv/clawrdp-for-macos"
   },
-  "homepage": "https://github.com/HMAKT99/ClawRDP",
-  "documentation": "https://github.com/HMAKT99/ClawRDP/blob/main/docs/agent-api.md",
-  "support": "https://github.com/HMAKT99/ClawRDP/issues",
+  "homepage": "https://github.com/itguyvv/clawrdp-for-macos",
+  "documentation": "https://github.com/itguyvv/clawrdp-for-macos/blob/main/docs/agent-api.md",
+  "support": "https://github.com/itguyvv/clawrdp-for-macos/issues",
   "license": "Apache-2.0",
   "keywords": ["macos", "computer-use", "automation", "screenshot", "virtual-display", "rdp"],
   "server": {
