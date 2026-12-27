@@ -87,24 +87,30 @@ pub(crate) fn preferred_capabilities() -> Vec<CapabilitySet> {
 /// (observed with a client that confirmed `V10_7 { flags: 0x0 }`). Those clients fall back to
 /// the raw ClearCodec + RemoteFX Progressive path, which every EGFX client can decode.
 pub(crate) fn avc420_allowed(caps: &CapabilitySet) -> bool {
+    // `CLAWRDP_FORCE_AVC=1`: treat an empty V10.x flag set as "AVC not disabled" —
+    // the spec reading (AVC_DISABLED is a flag bit; its absence means enabled). The
+    // empty-flags → raw fallback above was added when one mstsc build showed a black
+    // surface with AVC420; if that was really an encoder-side bug (since fixed), this
+    // switch lets such clients get the hardware H.264 path. Off by default.
+    let force = std::env::var("CLAWRDP_FORCE_AVC").as_deref() == Ok("1");
     match caps {
         CapabilitySet::V8 { .. } => false,
         CapabilitySet::V8_1 { flags } => flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
         CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
-            !flags.is_empty() && !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
         }
         CapabilitySet::V10_1 => true,
         CapabilitySet::V10_3 { flags } => {
-            !flags.is_empty() && !flags.contains(CapabilitiesV103Flags::AVC_DISABLED)
+            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV103Flags::AVC_DISABLED)
         }
         CapabilitySet::V10_4 { flags }
         | CapabilitySet::V10_5 { flags }
         | CapabilitySet::V10_6 { flags }
         | CapabilitySet::V10_6Err { flags } => {
-            !flags.is_empty() && !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
+            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
         }
         CapabilitySet::V10_7 { flags } => {
-            !flags.is_empty() && !flags.contains(CapabilitiesV107Flags::AVC_DISABLED)
+            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV107Flags::AVC_DISABLED)
         }
     }
 }
