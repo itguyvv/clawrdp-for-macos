@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="418" viewBox="0 0 1200 418" role="img" aria-labelledby="title desc">
+  <title id="title">ClawRDP connection example</title>
+  <desc id="desc">Use the Mac address, username and dedicated ClawRDP password in your RDP client. Sample data only.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="0.45">
+      <stop stop-color="#06132c"/><stop offset="1" stop-color="#102957"/>
+    </linearGradient>
+    <linearGradient id="wire" gradientUnits="userSpaceOnUse" x1="430" x2="769">
+      <stop stop-color="#3284ff"/><stop offset=".55" stop-color="#7fbbff"/><stop offset="1" stop-color="#ff8c43"/>
+    </linearGradient>
+    <g id="link" fill="none" stroke-width="3">
+      <path d="M430 0H769" stroke="url(#wire)"/>
+      <circle cx="430" r="6" fill="#72b9ff"/>
+      <path d="M758 -7L770 0 758 7" stroke="#ff9f63" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </defs>
+  <rect width="1200" height="418" rx="24" fill="url(#bg)"/>
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+    <g fill="#fff" font-weight="600" font-size="31">
+      <text x="60" y="73">ClawRDP on Mac</text>
+      <text x="795" y="73">RDP client</text>
+    </g>
+    <g fill="#182e53" stroke="#365078">
+      <rect x="49" y="106" width="367" height="251" rx="18"/>
+      <rect x="784" y="106" width="367" height="251" rx="18"/>
+    </g>
+    <path d="M72 190H393 M72 273H393 M807 190H1128 M807 273H1128" stroke="#395276"/>
+    <use xlink:href="#link" y="149"/><use xlink:href="#link" y="232"/><use xlink:href="#link" y="315"/>
+    <g fill="#0b1e40" stroke="#375886">
+      <rect x="488" y="123" width="224" height="52" rx="26"/>
+      <rect x="488" y="206" width="224" height="52" rx="26"/>
+      <rect x="488" y="289" width="224" height="52" rx="26"/>
+    </g>
+    <g fill="#d8ebff" font-size="26">
+      <text x="78" y="158">Address</text><text x="78" y="241">Username</text><text x="78" y="324">Password</text>
+      <text x="813" y="158">PC name / Computer</text><text x="813" y="241">User name</text><text x="813" y="324">Password</text>
+    </g>
+    <g fill="#fff" font-family="SFMono-Regular, Consolas, monospace" text-anchor="middle" font-size="24">
+      <text x="600" y="157">studio.local</text>
+      <text x="600" y="240">alex</text>
+      <text x="600" y="323" letter-spacing="3">••••••••</text>
+    </g>
+    <g fill="none" stroke="#8ac5ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="361" y="43" width="43" height="28" rx="4"/><path d="M383 72V80M372 80H393"/>
+      <rect x="1087" y="43" width="43" height="28" rx="4"/><path d="M1080 77H1137"/>
+    </g>
+  </g>
+</svg>

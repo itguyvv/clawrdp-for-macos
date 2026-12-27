@@ -1,12 +1,15 @@
 # ClawRDP documentation
 
+[English](../README.md) · [简体中文](../README.zh-CN.md) · [Download ClawRDP](https://github.com/itguyvv/clawrdp-for-macos/releases/latest)
+
 ## Using ClawRDP
+
 | Guide | What it covers |
 |---|---|
-| [README](../README.md) | Install, connect from each client, FAQ, troubleshooting |
+| [README](../README.md) | Install, connect from each client, use touch controls and troubleshoot |
 | [Remote access](remote-access.md) | Connecting from outside your network with Tailscale, and waking a sleeping Mac |
 | [Agent API and MCP](agent-api.md) | Letting local AI agents see and drive the Mac: setup, MCP tools, REST API, security model |
-| [Beta testing guide](beta-testing.md) | A test script for 0.9 beta testers, and how to report results |
+| [Beta testing guide](beta-testing.md) | Historical test script for the 0.9 beta |
 
 ## How it works
 | Document | What it covers |

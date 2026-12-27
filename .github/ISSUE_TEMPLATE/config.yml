@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/HMAKT99/ClawRDP/security/advisories/new
     about: Please report vulnerabilities privately, not as a public issue.
   - name: Troubleshooting guide
-    url: https://github.com/HMAKT99/ClawRDP#troubleshooting
+    url: https://github.com/itguyvv/clawrdp-for-macos#troubleshooting
     about: Common connection, permission and performance problems, and how to fix them.
