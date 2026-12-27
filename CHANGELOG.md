@@ -2,7 +2,11 @@
 
 All notable changes are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.0] — 2026-12-27
+
+First tagged release of the ClawRDP fork: a native macOS RDP server with a
+hybrid lossless/video codec, adaptive streaming, touch input, an onboarding
+wizard and an optional reliable UDP transport.
 
 ### Fork note
 - This repository (`itguyvv/clawrdp-for-macos`) is a customized fork of
@@ -11,6 +15,32 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
   Progressive raw codec with a FreeRDP-byte-parity RLGR1 encoder, automatic 30–60 fps
   with congestion-safe adaptive bitrate, H.264 caps negotiation fixes, black-surface
   diagnostics, and all the fixes listed below.
+
+### Added
+- Optional **reliable UDP transport** ([MS-RDPEMT] over [MS-RDPEUDP2]): bootstrapped
+  by a Server Initiate Multitransport Request on the MCS message channel, accepted
+  with an RDPUDP2 handshake that validates the client's cookie hash, then TLS inside
+  the tunnel and RDPTUNNEL CREATE/RESPONSE framing. EGFX graphics are routed through
+  the tunnel when it is ready (falling back to TCP automatically on backlog or
+  tunnel loss); client→server DVC data is injected into the DRDYNVC processor.
+  Opt-in via `CLAWRDP_RDP_UDP=1`; the session never depends on the tunnel.
+- **First-run onboarding wizard**: Screen Recording + Accessibility permission steps
+  with live grant polling, password setup and a connection guide.
+- `scripts/dev-signing.sh` creates a trusted self-signed code-signing identity so
+  permission grants survive rebuilds.
+- Brand refresh: ClawRDP identity, bundle ID `dev.clawrdp.ClawRDP`, `clawrdp-*`
+  crate/binary names, `CLAWRDP_*` environment variables.
+
+### Fixed
+- Multitransport Request PDUs ride the MCS **message channel** per [MS-RDPBCGR]
+  2.2.15.1 — I/O-channel delivery is a protocol violation that disconnects mstsc.
+- Onboarding: `CGRequestScreenCaptureAccess` alone no longer registers the app in
+  the Screen Recording list on macOS 15+; a ScreenCaptureKit content query is used
+  so the app actually appears and can be granted.
+- The developer signing script now trusts the self-signed certificate; without it
+  tccd refuses to anchor permission records and permissions cannot be granted at all.
+- Graceful skip of security-flagged slow-path PDUs (multitransport/heartbeat)
+  instead of aborting the session.
 
 
 ### Fixed

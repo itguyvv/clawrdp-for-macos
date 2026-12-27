@@ -25,6 +25,19 @@ touch input and system audio.
 - **Touch input** on tablets/phones via MS-RDPEI: tap, swipe-to-scroll (content follows
   the finger, no accidental text selection), rest-then-drag, press-and-hold right click,
   two-finger scroll, pinch zoom and two-finger tap right click.
+- **Optional reliable UDP transport** ([MS-RDPEMT] over [MS-RDPEUDP2]) — moves
+  graphics-channel traffic off TCP onto a cookie-authenticated, TLS-protected
+  RDPUDP2 tunnel, eliminating TCP head-of-line blocking on lossy paths. Graphics
+  fall back to TCP automatically whenever the tunnel is not ready. Opt-in with
+  `CLAWRDP_RDP_UDP=1`.
+- **First-run onboarding wizard** — Screen Recording + Accessibility permissions
+  with live grant detection (ScreenCaptureKit-based registration on modern macOS),
+  password setup and connection guide, all in one flow.
+- **Graceful degradation everywhere** — protocol deviations never kill the session:
+  security-flagged slow-path PDUs are skipped, clients that decode slower get the
+  codec mix or frame rate reduced automatically, frames refused by the encoder
+  count as drops for adaptive bitrate, and a black-surface detector warns when the
+  capture pipeline loses content.
 - **Single active session** — a new connection replaces the old one only after it
   authenticates; failed logins lock out by IP (20 failures / 5 min) and connection noise
   never counts toward lockout.
@@ -66,6 +79,17 @@ to the client resolution.
 
 Settings (menu bar): display mode (virtual/physical), frame rate
 (Automatic 30–60 / 60 / 30), quality preset, LAN-only, keep-awake, agent API.
+
+### Experimental UDP transport
+
+```bash
+launchctl setenv CLAWRDP_RDP_UDP 1     # then restart ClawRDP
+```
+
+When enabled, every new session bootstraps an [MS-RDPEMT] reliable tunnel
+(RDPUDP2 + TLS on UDP 3389) and routes EGFX graphics through it. Any tunnel
+failure silently falls back to TCP — the session never depends on it. Graphics
+stay on TCP when the flag is off (default).
 
 ## Attribution
 
