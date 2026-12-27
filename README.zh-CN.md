@@ -7,19 +7,19 @@
 ![ClawRDP 产品示意图，Windows 笔记本远程连接一台没有外接显示器的 Mac mini](docs/media/hero.jpg)
 
 <p align="center">
-  <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.0/clawrdp-for-macos-arm64.zip"><strong>下载 Apple 芯片版 ↓</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/tag/v1.0.0">发布说明</a>
+  <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.1/clawrdp-for-macos-arm64.zip"><strong>下载 Apple 芯片版 ↓</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/tag/v1.0.1">发布说明</a>
   &nbsp; · &nbsp; <a href="#快速开始">快速开始</a>
   &nbsp; · &nbsp; <a href="docs/README.md">技术文档</a>
 </p>
 
 **ClawRDP 让 Mac 成为 RDP 远程桌面服务器。** 即使 Mac mini 没接显示器，你也可以从 Windows 笔记本、平板、另一台 Mac 或 Linux 电脑打开它的桌面。ClawRDP 在 Mac 菜单栏中运行，另一端用现有的远程桌面客户端就能在局域网内直连。
 
-**主机要求** · Apple 芯片（M1 或更新）及 macOS 14 或更高版本　**版本** · 1.0.0　**许可** · [Apache 2.0](LICENSE)
+**主机要求** · Apple 芯片（M1 或更新）及 macOS 14 或更高版本　**版本** · 1.0.1　**许可** · [Apache 2.0](LICENSE)
 
 ## 快速开始
 
-1. **在被控 Mac 上安装。** [下载 arm64 压缩包](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.0/clawrdp-for-macos-arm64.zip)，解压后将 `ClawRDP.app` 移入“应用程序”。登录 Mac 后打开它。
+1. **在被控 Mac 上安装。** [下载 arm64 压缩包](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.1/clawrdp-for-macos-arm64.zip)，解压后将 `ClawRDP.app` 移入“应用程序”。登录 Mac 后打开它。
 2. **按向导授予两项权限。** “屏幕录制”用于传输画面，“辅助功能”用于接收鼠标和键盘操作。如果系统提示重启应用，选择“退出并重新打开”。
 3. **设置 ClawRDP 专用密码。** 可保留自动生成的密码，也可自行设置至少 12 位的独立密码。向导最后会显示地址、用户名和证书指纹。
 4. **从同一网络内的另一台设备连接。** 填入向导中的地址、用户名和 ClawRDP 专用密码。客户端提示确认证书时，先与 Mac 上显示的指纹核对，一致后再接受。
@@ -40,9 +40,9 @@ xfreerdp3 /v:studio.local /u:alex /dynamic-resolution /gfx:avc420
 ```
 
 <details>
-<summary>校验 v1.0.0 下载文件</summary>
+<summary>校验 v1.0.1 下载文件</summary>
 
-在 ZIP 所在目录运行以下命令，将输出的摘要与[发布页提供的 SHA-256](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.0/clawrdp-for-macos-arm64.zip.sha256) 对比。
+在 ZIP 所在目录运行以下命令，将输出的摘要与[发布页提供的 SHA-256](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.1/clawrdp-for-macos-arm64.zip.sha256) 对比。
 
 ```sh
 shasum -a 256 clawrdp-for-macos-arm64.zip

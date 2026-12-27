@@ -63,18 +63,29 @@ impl TestPatternDisplay {
     }
 }
 
-/// Video-decoder-safe session ceiling. RDP AVC420 decoders in mstsc top out around
-/// 1080p: at Retina sizes (2560x1600) H.264 renders NOTHING (black / frozen test
-/// pattern), and the raw tile path is ~500 KB per frame that the client's software
-/// decoder only manages at 2-14 fps with the cursor stuttering (measured 2026-12-27).
-/// Requests above the ceiling are scaled down proportionally (2560x1600 -> 1728x1080).
-/// Override with `CLAWRDP_MAX_SESSION_WIDTH` / `CLAWRDP_MAX_SESSION_HEIGHT`.
+/// Session size limit for the H.264 (AVC420) path only. RDP AVC420 decoders in mstsc
+/// top out around 1080p: at Retina sizes (2560x1600) H.264 rendered NOTHING (black /
+/// frozen test pattern, measured 2026-12-27), so requests are scaled down
+/// proportionally (2560x1600 -> 1728x1080).
+///
+/// The RAW path has no such limit and must keep the client's native size: clamping a
+/// 2560x1600 client to 1728x1080 showed a small desktop centred in the client window
+/// (black bars all round, observed 2026-12-27). Therefore the ceiling is OFF by
+/// default; it applies when the H.264 path is forced (`CLAWRDP_FORCE_AVC=1`) or when
+/// `CLAWRDP_MAX_SESSION_WIDTH` / `CLAWRDP_MAX_SESSION_HEIGHT` are set explicitly.
 fn codec_ceiling() -> (u32, u32) {
-    fn env_u32(key: &str, default: u32) -> u32 {
-        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    fn env_u32(key: &str) -> Option<u32> {
+        std::env::var(key).ok().and_then(|v| v.parse().ok())
     }
-    let w = env_u32("CLAWRDP_MAX_SESSION_WIDTH", 1920).clamp(640, u32::from(MAX_WIDTH));
-    let h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT", 1080).clamp(480, u32::from(MAX_HEIGHT));
+    let forced_avc = std::env::var("CLAWRDP_FORCE_AVC").as_deref() == Ok("1");
+    let default_w = if forced_avc { 1920 } else { u32::from(MAX_WIDTH) };
+    let default_h = if forced_avc { 1080 } else { u32::from(MAX_HEIGHT) };
+    let w = env_u32("CLAWRDP_MAX_SESSION_WIDTH")
+        .unwrap_or(default_w)
+        .clamp(640, u32::from(MAX_WIDTH));
+    let h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT")
+        .unwrap_or(default_h)
+        .clamp(480, u32::from(MAX_HEIGHT));
     (w, h)
 }
 

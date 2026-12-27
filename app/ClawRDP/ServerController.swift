@@ -293,7 +293,9 @@ final class ServerController: ObservableObject {
         // Shows the system prompt the first time; input is ignored until granted.
         // "AXTrustedCheckOptionPrompt" is the value of kAXTrustedCheckOptionPrompt (a C global).
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if !AXIsProcessTrustedWithOptions(options) {
+        if AXIsProcessTrustedWithOptions(options) {
+            log.notice("Accessibility granted; input pipeline active")
+        } else {
             lastNotice = "Grant Accessibility to ClawRDP in System Settings to enable keyboard and mouse"
             log.notice("Accessibility not granted; input is ignored")
         }

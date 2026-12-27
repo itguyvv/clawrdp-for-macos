@@ -522,12 +522,10 @@ impl Sequence for Acceptor {
                     if let Some(client_size) =
                         validate_desktop_size(gcc_blocks.core.desktop_width, gcc_blocks.core.desktop_height)
                     {
-                        // Clamp to what client video decoders actually handle. RDP AVC420
-                        // (MS-RDPEGFX) decoders in mstsc top out around 1080p: a Retina
-                        // 2560x1600 session renders NOTHING (black / frozen test pattern),
-                        // and the raw tile path at that size is ~500 KB per frame that the
-                        // client's software decoder can only chew at 2-14 fps. Scale the
-                        // request down proportionally (2560x1600 -> 1728x1080).
+                        // Clamp only for the H.264 path (forced AVC or explicit limits):
+                        // AVC420 decoders in mstsc top out around 1080p, where a Retina
+                        // 2560x1600 session renders NOTHING. Raw sessions keep the client's
+                        //native size (clamping them showed a small centred picture).
                         let client_size = clamp_session_size(client_size);
                         if client_size != self.desktop_size {
                             debug!(
@@ -943,15 +941,19 @@ fn create_gcc_blocks(
     }
 }
 
-/// Caps a negotiated desktop size to the video-decoder-safe limit
-/// (`CLAWRDP_MAX_SESSION_WIDTH` x `CLAWRDP_MAX_SESSION_HEIGHT`, default 1920x1080),
-/// preserving aspect ratio and keeping dimensions even (H.264 requirement).
+/// Caps a negotiated desktop size to the H.264 video-decoder-safe limit, preserving
+/// aspect ratio and keeping dimensions even (H.264 requirement). The limit applies
+/// only when the H.264 path is forced (`CLAWRDP_FORCE_AVC=1`, default 1920x1080) or
+/// when `CLAWRDP_MAX_SESSION_WIDTH` / `CLAWRDP_MAX_SESSION_HEIGHT` are set explicitly.
+/// The raw path keeps the client's native size: clamping it showed a small 1728x1080
+/// desktop centred in a 2560x1600 client window (observed 2026-12-27).
 fn clamp_session_size(size: DesktopSize) -> DesktopSize {
-    fn env_u32(key: &str, default: u32) -> u32 {
-        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    fn env_u32(key: &str) -> Option<u32> {
+        std::env::var(key).ok().and_then(|v| v.parse().ok())
     }
-    let max_w = env_u32("CLAWRDP_MAX_SESSION_WIDTH", 1920);
-    let max_h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT", 1080);
+    let forced_avc = std::env::var("CLAWRDP_FORCE_AVC").as_deref() == Ok("1");
+    let max_w = env_u32("CLAWRDP_MAX_SESSION_WIDTH").unwrap_or(if forced_avc { 1920 } else { 8192 });
+    let max_h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT").unwrap_or(if forced_avc { 1080 } else { 8192 });
     let (w, h) = (u32::from(size.width), u32::from(size.height));
     if w <= max_w && h <= max_h {
         return size;

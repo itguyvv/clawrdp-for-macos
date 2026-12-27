@@ -2,6 +2,51 @@
 
 All notable changes are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.1] — 2026-12-27
+
+Stability release. Reverts the experimental H.264 forcing and pointer-position echo,
+and fixes the causes of freezes, cursor drift and stutter found with real mstsc
+sessions. Raw (ClearCodec + RemoteFX Progressive) remains the default path.
+
+### Fixed
+- Audio capture no longer starts a second, 2×2 @ 1 fps ScreenCaptureKit video
+  capture alongside the real video stream. ScreenCaptureKit produced one frame per
+  second for that audio stream with no screen output registered (`stream output NOT
+  found. Dropping frame`), competing with the video stream and starving it to 0 fps
+  a few seconds into every session with audio. Audio capture is now truly audio-only
+  (0×0 output).
+- Cumulative EGFX frame acknowledgement: `frameId` acknowledges every frame up to
+  and including it ([MS-RDPEGFX] 2.2.4.1), not only that frame. Skipped IDs stayed
+  in flight forever and permanently back-pressured the graphics pipeline. The
+  in-flight window is now derived from acknowledge latency (3..16 frames) instead
+  of starving the pipeline to one frame.
+- Raw sessions keep the client's native resolution. The 1920×1080 H.264
+  decoder-safety clamp now applies only when the H.264 path is forced
+  (`CLAWRDP_FORCE_AVC=1`) or `CLAWRDP_MAX_SESSION_WIDTH` /
+  `CLAWRDP_MAX_SESSION_HEIGHT` are set explicitly — clamping a 2560×1600 raw
+  session showed a small 1728×1080 desktop centred in the client window.
+- Removed the pointer-position echo. RDP clients own the cursor position and need
+  only the cursor shape; echoing every mouse move as a PositionPointer PDU fought
+  the physical mouse whenever the session was scaled in the client window and
+  drifted the cursor to the top-left corner.
+- H.264 sessions capture at a constant rate. Switching 30↔60 fps several times a
+  second reconfigured the ScreenCaptureKit stream and stalled it at 0 encoded
+  frames. `AdaptiveBitrate` now ignores the first two startup samples and tolerates
+  a single refused frame instead of reading the cold decoder as congestion.
+- Raw path frame-rate throttle: 15 fps after three consecutive seconds with
+  acknowledge latency above 120 ms or at least five dropped/skipped frames per
+  second, back to 30 fps after five healthy seconds.
+- Raw video telemetry now includes the core pipeline state (in-flight frames,
+  acknowledge latency and core-side drops) at notice level, so real client sessions
+  can be diagnosed afterwards.
+
+### Added
+- `scripts/verify-permissions.sh` checks identifier and signing consistency
+  (`Info.plist` = `codesign` = designated requirement = `dev.clawrdp.ClawRDP`, and
+  the certificate leaf hash against the local `ClawRDP Dev` identity) and then
+  verifies Screen Recording and Accessibility against a real probe session. A
+  bundle-ID or certificate mismatch is reported before remote access is tested.
+
 ## [1.0.0] — 2026-12-27
 
 First tagged release of the ClawRDP fork: a native macOS RDP server with a
