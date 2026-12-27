@@ -302,11 +302,12 @@ final class ServerController: ObservableObject {
         let publisher = CursorPublisher(scale: { input.currentScale() }, send: { server.setPointer($0) })
         publisher.start()
         cursor = publisher
-        // Pointer-position echo: the client moves its local cursor the instant the
-        // mouse input arrives instead of waiting for a captured video frame.
-        input.cursorPositionEcho = { [weak self] x, y in
-            _ = self?.server?.setPointerPosition(x: x, y: y)
-        }
+        // NOTE: NO pointer-position echo. RDP clients own the cursor position
+        // themselves (they only need the shape from CursorPublisher). Echoing every
+        // mouse move as a PositionPointer PDU makes mstsc move its local cursor, which
+        // fights the user's physical mouse whenever the session is scaled in the
+        // client window — a positive feedback loop that drifts the cursor to the
+        // top-left corner and makes the mouse unusable (observed 2026-12-27).
         // Input activity predicts an on-screen change: boost the frame rate now, so
         // the captured feedback of this very interaction is at 60 fps, not 30.
         input.inputActivityHandler = { [weak self] in
