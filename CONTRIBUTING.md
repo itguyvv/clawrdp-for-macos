@@ -2,8 +2,8 @@
 
 Thanks for your interest! Bug reports, test reports, documentation fixes and code are all welcome. By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-- **Found a bug?** Open a [bug report](https://github.com/HMAKT99/ClawRDP/issues/new?template=bug_report.yml) and attach **Export Diagnostics…** from the menu.
-- **Testing the beta?** Follow [docs/beta-testing.md](docs/beta-testing.md) and file a [beta test report](https://github.com/HMAKT99/ClawRDP/issues/new?template=beta_report.yml).
+- **Found a bug?** Open a [bug report](https://github.com/itguyvv/clawrdp-for-macos/issues/new?template=bug_report.yml) and attach **Export Diagnostics…** from the menu.
+- **Testing the beta?** Follow [docs/beta-testing.md](docs/beta-testing.md) and file a [beta test report](https://github.com/itguyvv/clawrdp-for-macos/issues/new?template=beta_report.yml).
 - **Security issue?** Don't open a public issue. See [SECURITY.md](SECURITY.md).
 - **Bigger change?** Open an issue first, so we can agree on the approach before you invest time.
 
@@ -21,7 +21,7 @@ ClawRDP is built only from:
 Requirements: an Apple silicon Mac with macOS 14+, Xcode 16+, Rust stable via [rustup](https://rustup.rs), and `brew install xcodegen swiftlint`.
 
 ```sh
-git clone https://github.com/HMAKT99/ClawRDP.git && cd ClawRDP
+git clone https://github.com/itguyvv/clawrdp-for-macos.git && cd clawrdp-for-macos
 make dev-signing   # once: a local code-signing identity, so macOS permissions survive rebuilds
 make build         # Rust core + app → app/build/Build/Products/Release/ClawRDP.app
 make test          # cargo test + XCTest
@@ -37,7 +37,7 @@ For Xcode, run `make core project` and open `app/ClawRDP.xcodeproj`. The project
 | `make audit` | `cargo audit` of Rust dependencies |
 | `make package` / `make release` | Unsigned DMG / versioned release artifacts (see [docs/releasing.md](docs/releasing.md)) |
 
-**README screenshots** are rendered from the real views with sample data: `TEST_RUNNER_CLAWRDP_SCREENSHOTS=$PWD/docs/media make test-app`.
+**Optional UI screenshots** can be rendered from the real views with sample data: `TEST_RUNNER_CLAWRDP_SCREENSHOTS=$PWD/build/screenshots make test-app`.
 
 **Testing against the running app without a GUI client.** `core/clawrdp-core/examples/probe.rs` connects like a real client (TLS and NLA), and can measure video, input, resize and audio. The usage is in [docs/testing.md](docs/testing.md). Some live tests take over the mouse and keyboard, and the real-display tests are opt-in (`TEST_RUNNER_CLAWRDP_VD_TESTS=1`).
 

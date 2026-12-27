@@ -1,6 +1,6 @@
 # Reaching your Mac from anywhere
 
-ClawRDP only accepts connections from your local network. It never opens a port to the internet. To connect from outside your home or office, use **Tailscale**: a free (for personal use) private network between your own devices, built on WireGuard. ClawRDP already accepts Tailscale addresses, so you don't need to change any settings.
+By default, ClawRDP only accepts connections from your local network. It never opens a port to the internet. To connect from outside your home or office, use **Tailscale**: a free (for personal use) private network between your own devices, built on WireGuard. ClawRDP already accepts Tailscale addresses, so you don't need to change any settings.
 
 ## One-time setup (about 5 minutes)
 
