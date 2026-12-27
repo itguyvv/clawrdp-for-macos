@@ -60,17 +60,34 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// system add the app and show the alert. Call this (not the legacy API) from
     /// onboarding; safe to call repeatedly.
     static func requestPermission() {
-        Self.log2.info("requestPermission: preflight=\(CGPreflightScreenCaptureAccess())")
+        let preflight = CGPreflightScreenCaptureAccess()
+        Self.debugLog("requestPermission: preflight=\(preflight)")
         _ = CGRequestScreenCaptureAccess() // macOS ≤ 14 prompt
         Task {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(
                     false, onScreenWindowsOnly: false
                 )
-                Self.log2.info("SCShareableContent: \(content.displays.count) displays, \(content.windows.count) windows")
+                Self.debugLog("SCShareableContent OK: \(content.displays.count) displays, \(content.windows.count) windows")
             } catch {
-                Self.log2.error("SCShareableContent failed: \(String(describing: error))")
+                Self.debugLog("SCShareableContent FAILED: \(String(describing: error))\nns=\((error as NSError))")
             }
+        }
+    }
+
+    /// Append-only debug log for permission-flow forensics (os_log info is not
+    /// persisted and --private hides error details; a file has neither problem).
+    static func debugLog(_ line: String) {
+        Self.log2.info("\(line, privacy: .public)")
+        let url = URL(fileURLWithPath: "~/Library/Application Support/ClawRDP/capture-debug.log")
+            .resolvingSymlinksInPath()
+        let stamped = "[\(Date())] \(line)\n"
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(stamped.data(using: .utf8)!)
+            try? handle.close()
+        } else {
+            try? stamped.data(using: .utf8)?.write(to: url)
         }
     }
 

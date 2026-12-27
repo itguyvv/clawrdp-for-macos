@@ -79,13 +79,14 @@ sign() {
     trap "security list-keychains -d user -s $(printf '%q ' "${original[@]}")" RETURN
     security list-keychains -d user -s "${original[@]}" "$keychain"
     # Nested executables first (the MCP shim), then the app that seals them.
+    local ent="$repo/packaging/ClawRDP.entitlements"
     local helper="$app/Contents/MacOS/clawrdp-mcp"
     if [[ -f "$helper" ]]; then
-        codesign --force --sign "$(identity_hash)" --keychain "$keychain" \
-            --options runtime --timestamp=none "$helper"
+        codesign --force --entitlements "$ent" --sign "$(identity_hash)" --keychain "$keychain" \
+            --timestamp=none "$helper"
     fi
-    codesign --force --sign "$(identity_hash)" --keychain "$keychain" \
-        --options runtime --timestamp=none "$app"
+    codesign --force --entitlements "$ent" --sign "$(identity_hash)" --keychain "$keychain" \
+        --timestamp=none "$app"
     codesign --verify --strict "$app"
     echo "signed $app with $name"
 }
