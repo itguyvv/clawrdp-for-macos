@@ -89,11 +89,17 @@ final class InputPipeline: @unchecked Sendable {
     }
 
     /// Session pixels per display point, for cursor scaling.
+    /// Always read on `queue` (this queue is where `setSession` mutates it), so no
+    /// synchronization is needed — a `queue.sync` here would deadlock if called while
+    /// already running on `queue` (EXC_BREAKPOINT crash, fixed 2026-12-27).
     var mapper: CoordinateMapper {
-        queue.sync { injector.mapper }
+        injector.mapper
     }
 
+    /// Called from the CursorPublisher's main-actor timer — read without `queue.sync`
+    /// so the main thread can never block behind a burst of input events (and so this
+    /// can never deadlock if ever called while already running on `queue`).
     func currentScale() -> Double {
-        queue.sync { injector.mapper.scale }
+        injector.mapper.scale
     }
 }
