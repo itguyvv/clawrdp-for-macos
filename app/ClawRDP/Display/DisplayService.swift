@@ -17,7 +17,7 @@ enum DisplayMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .automatic: "Automatic (virtual when headless)"
+        case .automatic: "Automatic (recommended — matched to client)"
         case .virtual: "Virtual display (matched to client)"
         case .physical: "Physical display (scaled)"
         }
@@ -62,10 +62,14 @@ final class DisplayService {
     /// virtual display as needed.
     func prepare(width: Int, height: Int, scalePercent: Int?, mode: DisplayMode) async -> DisplayTarget? {
         let physical = physicalDisplays()
+        // .automatic always prefers the virtual display: per-client resolution is
+        // the product's core behavior, regardless of whether a physical monitor is
+        // attached (regression 2026-12-27: automatic degraded to the fixed physical
+        // resolution whenever a monitor was connected, breaking every remote
+        // client's viewport). .physical mirrors the real display on purpose.
         let useVirtual = switch mode {
-        case .virtual: true
+        case .virtual, .automatic: true
         case .physical: false
-        case .automatic: physical.isEmpty
         }
         if useVirtual, provider.isAvailable {
             let hiDPI = Self.wantsHiDPI(width: width, height: height, scalePercent: scalePercent)
