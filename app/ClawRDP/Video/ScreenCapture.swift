@@ -53,6 +53,20 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         self.onStop = onStop
     }
 
+    /// Triggers the modern macOS permission flow. On macOS 15+,
+    /// `CGRequestScreenCaptureAccess` alone no longer registers the app in the
+    /// Screen Recording list — a ScreenCaptureKit content query is what makes the
+    /// system add the app and show the alert. Call this (not the legacy API) from
+    /// onboarding; safe to call repeatedly.
+    static func requestPermission() {
+        _ = CGRequestScreenCaptureAccess() // macOS ≤ 14 prompt
+        Task {
+            _ = try? await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: false
+            )
+        }
+    }
+
     static func streamConfiguration(_ config: Configuration) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
         cfg.width = config.codedWidth

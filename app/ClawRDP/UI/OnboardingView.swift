@@ -53,7 +53,7 @@ struct OnboardingView: View {
             Text("ClawRDP needs to see the screen to send it to your remote client. Click the button, " +
                  "turn on ClawRDP in the list, and come back.")
             PermissionRow(granted: screenGranted, action: "Open Screen Recording Settings") {
-                CGRequestScreenCaptureAccess()
+                ScreenCapture.requestPermission()
                 open("Privacy_ScreenCapture")
             }
             if !screenGranted {

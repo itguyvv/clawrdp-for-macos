@@ -326,8 +326,9 @@ extension ServerController {
     private func startVideo(width: Int, height: Int, scalePercent: Int?) {
         guard server != nil else { return }
         guard CGPreflightScreenCaptureAccess() else {
-            // Shows the system prompt the first time; afterwards the user must use Settings.
-            CGRequestScreenCaptureAccess()
+            // Registers the app in the Screen Recording list and shows the system
+            // prompt the first time; afterwards the user must use Settings.
+            ScreenCapture.requestPermission()
             lastNotice = "Grant Screen Recording to ClawRDP in System Settings, then reconnect"
             log.notice("Screen Recording not granted; client sees the test pattern")
             return
