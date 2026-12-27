@@ -63,10 +63,46 @@ impl TestPatternDisplay {
     }
 }
 
+/// Session size limit for the H.264 (AVC420) path only. RDP AVC420 decoders in mstsc
+/// top out around 1080p: at Retina sizes (2560x1600) H.264 rendered NOTHING (black /
+/// frozen test pattern, measured 2026-12-27), so requests are scaled down
+/// proportionally (2560x1600 -> 1728x1080).
+///
+/// The RAW path has no such limit and must keep the client's native size: clamping a
+/// 2560x1600 client to 1728x1080 showed a small desktop centred in the client window
+/// (black bars all round, observed 2026-12-27). Therefore the ceiling is OFF by
+/// default; it applies when the H.264 path is forced (`CLAWRDP_FORCE_AVC=1`) or when
+/// `CLAWRDP_MAX_SESSION_WIDTH` / `CLAWRDP_MAX_SESSION_HEIGHT` are set explicitly.
+fn codec_ceiling() -> (u32, u32) {
+    fn env_u32(key: &str) -> Option<u32> {
+        std::env::var(key).ok().and_then(|v| v.parse().ok())
+    }
+    let forced_avc = std::env::var("CLAWRDP_FORCE_AVC").as_deref() == Ok("1");
+    let default_w = if forced_avc { 1920 } else { u32::from(MAX_WIDTH) };
+    let default_h = if forced_avc { 1080 } else { u32::from(MAX_HEIGHT) };
+    let w = env_u32("CLAWRDP_MAX_SESSION_WIDTH")
+        .unwrap_or(default_w)
+        .clamp(640, u32::from(MAX_WIDTH));
+    let h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT")
+        .unwrap_or(default_h)
+        .clamp(480, u32::from(MAX_HEIGHT));
+    (w, h)
+}
+
 fn clamp_size(size: DesktopSize) -> DesktopSize {
+    let width = size.width.clamp(MIN_SIDE, MAX_WIDTH);
+    let height = size.height.clamp(MIN_SIDE, MAX_HEIGHT);
+    let (max_w, max_h) = codec_ceiling();
+    let (w, h) = (u32::from(width), u32::from(height));
+    if w <= max_w && h <= max_h {
+        return DesktopSize { width, height };
+    }
+    let scale = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
+    let nw = ((f64::from(w) * scale).floor() as u32).clamp(u32::from(MIN_SIDE), max_w) & !1;
+    let nh = ((f64::from(h) * scale).floor() as u32).clamp(u32::from(MIN_SIDE), max_h) & !1;
     DesktopSize {
-        width: size.width.clamp(MIN_SIDE, MAX_WIDTH),
-        height: size.height.clamp(MIN_SIDE, MAX_HEIGHT),
+        width: u16::try_from(nw).unwrap_or(width),
+        height: u16::try_from(nh).unwrap_or(height),
     }
 }
 

@@ -29,6 +29,8 @@ struct AdaptiveBitrate: Equatable {
     private var healthySeconds = 0
     private var bestLatencyMs = Double.infinity
     private var previousLatencyBad = false
+    /// Samples seen since the session started; the first two are a warm-up.
+    private var samples = 0
 
     init(target: Int) {
         self.target = target
@@ -57,6 +59,15 @@ struct AdaptiveBitrate: Equatable {
 
     /// Feeds one second of measurements; returns the new bit rate if it changed.
     mutating func update(_ sample: Sample) -> Int? {
+        samples += 1
+        // Warm-up: the client's first decodes are slow (cold decoder, first IDR) and a
+        // couple of frames get refused while the pipeline fills. Treating that as
+        // congestion kicks off a back-off spiral at the very start of every session.
+        if samples <= 2 {
+            if sample.ackLatencyMs > 0 { bestLatencyMs = min(bestLatencyMs, sample.ackLatencyMs) }
+            congested = false
+            return nil
+        }
         if sample.ackLatencyMs > 0 { bestLatencyMs = min(bestLatencyMs, sample.ackLatencyMs) }
         let latencyLimit = max(80, (bestLatencyMs.isFinite ? bestLatencyMs : 0) * 3)
         let latencyBad = sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit
@@ -67,7 +78,9 @@ struct AdaptiveBitrate: Equatable {
             || (sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit * 3)
         // One bad-latency second alone is not congestion (could be a client decode hiccup);
         // two in a row are.
-        congested = sample.skippedFrames > 0 || backlog || (latencyBad && previousLatencyBad)
+        // A single refused frame is not congestion either (a momentary full in-flight
+        // window while the client presents); two or more per second is.
+        congested = sample.skippedFrames >= 2 || backlog || (latencyBad && previousLatencyBad)
         previousLatencyBad = latencyBad
         let previous = current
         if congested {

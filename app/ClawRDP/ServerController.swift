@@ -71,6 +71,7 @@ final class ServerController: ObservableObject {
     private var blackCaptureSeconds = 0
     private var slowAckSeconds = 0
     private var fastAckSeconds = 0
+    private var lastCoreDroppedForGov: UInt64 = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -292,7 +293,9 @@ final class ServerController: ObservableObject {
         // Shows the system prompt the first time; input is ignored until granted.
         // "AXTrustedCheckOptionPrompt" is the value of kAXTrustedCheckOptionPrompt (a C global).
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if !AXIsProcessTrustedWithOptions(options) {
+        if AXIsProcessTrustedWithOptions(options) {
+            log.notice("Accessibility granted; input pipeline active")
+        } else {
             lastNotice = "Grant Accessibility to ClawRDP in System Settings to enable keyboard and mouse"
             log.notice("Accessibility not granted; input is ignored")
         }
@@ -301,11 +304,12 @@ final class ServerController: ObservableObject {
         let publisher = CursorPublisher(scale: { input.currentScale() }, send: { server.setPointer($0) })
         publisher.start()
         cursor = publisher
-        // Pointer-position echo: the client moves its local cursor the instant the
-        // mouse input arrives instead of waiting for a captured video frame.
-        input.cursorPositionEcho = { [weak self] x, y in
-            _ = self?.server?.setPointerPosition(x: x, y: y)
-        }
+        // NOTE: NO pointer-position echo. RDP clients own the cursor position
+        // themselves (they only need the shape from CursorPublisher). Echoing every
+        // mouse move as a PositionPointer PDU makes mstsc move its local cursor, which
+        // fights the user's physical mouse whenever the session is scaled in the
+        // client window — a positive feedback loop that drifts the cursor to the
+        // top-left corner and makes the mouse unusable (observed 2026-12-27).
         // Input activity predicts an on-screen change: boost the frame rate now, so
         // the captured feedback of this very interaction is at 60 fps, not 30.
         input.inputActivityHandler = { [weak self] in
@@ -443,6 +447,10 @@ extension ServerController {
                 text += String(format: " · rtt %.0f ms · target %.1f Mbit/s%@", sample.ackLatencyMs,
                                Double(rate) / 1_000_000, congested ? " (congested)" : "")
             }
+            // Core-side pipeline state — the ground truth for smoothness diagnosis.
+            text += String(format: " · inflight %d · ack %.0f ms · cdrop %d · cap %@",
+                           Int(core.frames_in_flight), sample.ackLatencyMs, coreDropped,
+                           video.activeFrameRate != video.frameRate ? String(video.activeFrameRate) : "-")
             if video.activeFrameRate != video.frameRate {
                 text += " · \(video.activeFrameRate) fps"
             }
@@ -469,9 +477,23 @@ extension ServerController {
         // Raw path client-speed governor: the near-lossless frames are decoded in software by
         // the client, so match the send rate to how fast it actually acks. Slow acks (client
         // decode lag) throttle capture to 15 fps; sustained fast acks restore 30 fps.
+        // Raw-path client-speed governor. The previous rule dropped capture to 15 fps
+        // whenever ack latency exceeded 120 ms — but ack latency is mostly pipeline
+        // depth (decode + present + vsync of a software-decoded client), so desktop
+        // clients were pinned at 15 fps permanently, which IS the "choppy" look. Only
+        // throttle when frames are actually being refused/dropped (pipeline overflowing
+        // at the sized in-flight cap = the client genuinely falling behind).
+        // Measured on a real mstsc session at Retina resolution (2026-12-27): without this
+        // throttle the raw path ran at 2–14 fps with 29 Mbit/s bursts and constant skips —
+        // the client's software decoder cannot keep up with near-lossless full-screen tiles,
+        // and pointer updates queue behind the giant frames (cursor jumping). Ack latency
+        // > 120 ms is a reliable signal of that; drop to 15 fps, restore when it clears.
         if video.isRaw, let server {
             let rttMs = Double(server.videoStats.ack_latency_us) / 1000
-            if rttMs > 120 {
+            let coreDropped = Int(server.videoStats.frames_dropped &- lastCoreDroppedForGov)
+            lastCoreDroppedForGov = server.videoStats.frames_dropped
+            let overloaded = rttMs > 120 || (coreDropped + skipped) >= 5
+            if overloaded {
                 slowAckSeconds += 1
                 fastAckSeconds = 0
                 if slowAckSeconds == 3 { video.setRawFrameRate(15) }
@@ -490,7 +512,9 @@ extension ServerController {
                 }
             }
         } else if quietStatsSeconds.isMultiple(of: 5) {
-            log.info("Video stats luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
+            // notice level: persisted in the unified log, so a real client session can be
+            // diagnosed afterwards with `log show` (info level is not retained).
+            log.notice("Video stats luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
         }
     }
 }

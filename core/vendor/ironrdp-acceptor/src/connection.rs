@@ -522,6 +522,11 @@ impl Sequence for Acceptor {
                     if let Some(client_size) =
                         validate_desktop_size(gcc_blocks.core.desktop_width, gcc_blocks.core.desktop_height)
                     {
+                        // Clamp only for the H.264 path (forced AVC or explicit limits):
+                        // AVC420 decoders in mstsc top out around 1080p, where a Retina
+                        // 2560x1600 session renders NOTHING. Raw sessions keep the client's
+                        //native size (clamping them showed a small centred picture).
+                        let client_size = clamp_session_size(client_size);
                         if client_size != self.desktop_size {
                             debug!(
                                 requested = ?client_size,
@@ -933,5 +938,32 @@ fn create_gcc_blocks(
         // send_multitransport_request (gated on CLAWRDP_RDP_UDP=1) only after the
         // interop is proven on the target network path.
         multi_transport_channel: None,
+    }
+}
+
+/// Caps a negotiated desktop size to the H.264 video-decoder-safe limit, preserving
+/// aspect ratio and keeping dimensions even (H.264 requirement). The limit applies
+/// only when the H.264 path is forced (`CLAWRDP_FORCE_AVC=1`, default 1920x1080) or
+/// when `CLAWRDP_MAX_SESSION_WIDTH` / `CLAWRDP_MAX_SESSION_HEIGHT` are set explicitly.
+/// The raw path keeps the client's native size: clamping it showed a small 1728x1080
+/// desktop centred in a 2560x1600 client window (observed 2026-12-27).
+fn clamp_session_size(size: DesktopSize) -> DesktopSize {
+    fn env_u32(key: &str) -> Option<u32> {
+        std::env::var(key).ok().and_then(|v| v.parse().ok())
+    }
+    let forced_avc = std::env::var("CLAWRDP_FORCE_AVC").as_deref() == Ok("1");
+    let max_w = env_u32("CLAWRDP_MAX_SESSION_WIDTH").unwrap_or(if forced_avc { 1920 } else { 8192 });
+    let max_h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT").unwrap_or(if forced_avc { 1080 } else { 8192 });
+    let (w, h) = (u32::from(size.width), u32::from(size.height));
+    if w <= max_w && h <= max_h {
+        return size;
+    }
+    let scale = f64::from(max_w) / f64::from(w);
+    let scale = scale.min(f64::from(max_h) / f64::from(h));
+    let nw = ((f64::from(w) * scale).floor() as u32).max(640) & !1;
+    let nh = ((f64::from(h) * scale).floor() as u32).max(480) & !1;
+    DesktopSize {
+        width: u16::try_from(nw).unwrap_or(size.width),
+        height: u16::try_from(nh).unwrap_or(size.height),
     }
 }

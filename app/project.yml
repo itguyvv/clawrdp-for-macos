@@ -25,8 +25,8 @@ targets:
       path: ClawRDP/Info.plist
       properties:
         CFBundleDisplayName: ClawRDP
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "10"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
         NSHumanReadableCopyright: "Copyright © 2026 ClawRDP contributors. Apache-2.0."
