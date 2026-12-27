@@ -283,174 +283,221 @@ pub fn parse_syn(datagram: &[u8]) -> Option<SynInfo> {
     Some(SynInfo { mtu, peer_window: window, cookie_hash })
 }
 
-/// Reliable-datagram server state for one established UDP tunnel (v3). This is the
-/// simplified port described in the module docs: reorder + cumulative short ACKs for the
-/// client's DATA, sequence-numbered DATA sends with retransmission, no FEC/lossy mode.
+/// Reliable datagram state for one IPv4 RDPUDP2/v3 tunnel. Packet sequence numbers
+/// drive ACKs; channel sequence numbers independently order the TLS byte stream.
 pub struct RdpUdp2Server {
     pub mtu: u16,
-    /// Client receive window (from SYN).
     pub peer_window: u16,
-    /// Next client sequence number we expect.
-    pub expected: u16,
-    base_known: bool,
-    /// Our next outgoing channel sequence number.
+    receive_base: Option<u16>,
+    received: std::collections::BTreeSet<u16>,
     out_seq: u16,
-    /// Oldest unacked outgoing sequence number.
-    out_base: u16,
-    /// Unacked outgoing datagrams by channel sequence number (for retransmission).
+    out_channel: u16,
     pending: std::collections::BTreeMap<u16, Vec<u8>>,
-    /// Out-of-order received DATA chunks (by client sequence number).
     reorder: std::collections::BTreeMap<u16, Vec<u8>>,
-    /// In-order received chunks ready for delivery.
-    delivery: std::collections::VecDeque<Vec<u8>>,
-    /// Next client sequence number expected for delivery.
-    next_client_seq: u16,
-    /// True once the client's initial sequence number is known.
-    client_seq_known: bool,
+    next_channel: u16,
 }
 
-/// What the caller should do after feeding a datagram.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FeedOutcome {
-    /// In-order payload chunks delivered (DVC data for the session).
     pub delivered: Vec<Vec<u8>>,
-    /// Datagrams to send now (ACKs / retransmissions).
     pub transmit: Vec<Vec<u8>>,
 }
 
+fn read_u16(input: &mut &[u8]) -> Option<u16> {
+    let (field, rest) = input.split_at_checked(2)?;
+    *input = rest;
+    Some(u16::from_le_bytes(field.try_into().ok()?))
+}
+
+fn next_channel(sequence: u16) -> u16 {
+    sequence.wrapping_add(1).max(1)
+}
+
+/// Parse the optional headers in RDPEUDP2 order before locating the channel payload.
+struct WireData<'a> {
+    ack: Option<u16>,
+    ack_vector: Option<(u16, &'a [u8])>,
+    ack_of_acks: Option<u16>,
+    data_seq: Option<u16>,
+    payload: &'a [u8],
+}
+
+impl<'a> WireData<'a> {
+    fn decode(flags: u16, mut payload: &'a [u8]) -> Option<Self> {
+        if flags & flags::ACK != 0 && flags & flags::ACKVEC != 0 {
+            return None;
+        }
+        let ack = if flags & flags::ACK != 0 {
+            let seq = read_u16(&mut payload)?;
+            let delayed = usize::from(*payload.get(4)? & 0x0f);
+            payload = payload.get(5 + delayed..)?;
+            Some(seq)
+        } else { None };
+        if flags & flags::OVERHEADSIZE != 0 { payload = payload.get(1..)?; }
+        if flags & flags::DELAYACKINFO != 0 { payload = payload.get(3..)?; }
+        let ack_of_acks = if flags & flags::AOA != 0 { Some(read_u16(&mut payload)?) } else { None };
+        let data_seq = if flags & flags::DATA != 0 { Some(read_u16(&mut payload)?) } else { None };
+        let ack_vector = if flags & flags::ACKVEC != 0 {
+            let base = read_u16(&mut payload)?;
+            let control = *payload.first()?;
+            let offset = if control & 0x80 != 0 { 5 } else { 1 };
+            let end = offset + usize::from(control & 0x7f);
+            let entries = payload.get(offset..end)?;
+            payload = payload.get(end..)?;
+            Some((base, entries))
+        } else { None };
+        Some(Self { ack, ack_vector, ack_of_acks, data_seq, payload })
+    }
+}
+
 impl RdpUdp2Server {
-    /// Creates the server state after accepting a v3 SYN (`rdpudp_accept` semantics:
-    /// initial sequence numbers and windows mirror the reference).
     pub fn accepted(mtu: u16, peer_window: u16) -> Self {
         Self {
             mtu,
             peer_window,
-            expected: consts::INITIAL_SEQUENCE,
-            base_known: false,
+            receive_base: None,
+            received: Default::default(),
             out_seq: consts::INITIAL_SEQUENCE,
-            out_base: consts::INITIAL_SEQUENCE,
-            pending: std::collections::BTreeMap::new(),
-            reorder: std::collections::BTreeMap::new(),
-            delivery: std::collections::VecDeque::new(),
-            next_client_seq: 0,
-            client_seq_known: false,
+            out_channel: 1,
+            pending: Default::default(),
+            reorder: Default::default(),
+            next_channel: 1,
         }
     }
 
-    /// Feeds one datagram received from the client (post-DTLS plaintext, swap undone by
-    /// [`parse`] inside). Returns the outcome; `transmit` datagrams must be sent on the
-    /// same UDP path.
+    fn apply_ack(&mut self, ack: u16) {
+        let last = self.out_seq.wrapping_sub(1);
+        if !seq16::after(ack, last) {
+            self.pending.retain(|&seq, _| seq16::after(seq, ack));
+        }
+    }
+
+    fn apply_ack_vector(&mut self, base: u16, entries: &[u8]) {
+        let mut offset = 0;
+        let mut received = Vec::new();
+        for &entry in entries {
+            if entry & 0x80 != 0 {
+                let length = usize::from(entry & 0x3f);
+                if entry & 0x40 != 0 { received.extend(offset..offset + length); }
+                offset += length;
+            } else {
+                received.extend((0..7).filter(|bit| entry & (1 << bit) != 0).map(|bit| offset + bit));
+                offset += 7;
+            }
+        }
+        let last = self.out_seq.wrapping_sub(1);
+        if seq16::after(base.wrapping_sub(1), last)
+            || received.iter().any(|&idx| seq16::after(seq16::add(base, idx), last))
+        {
+            return;
+        }
+        if received.first() != Some(&0) {
+            self.apply_ack(base.wrapping_sub(1));
+        }
+        for offset in received {
+            self.pending.remove(&seq16::add(base, offset));
+        }
+    }
+
     pub fn feed(&mut self, datagram: &mut [u8]) -> FeedOutcome {
         let mut outcome = FeedOutcome::default();
-        let Some((packet_type, flags, payload)) = parse(datagram) else {
-            return outcome;
-        };
-        let mut payload = payload;
+        let Some((packet_type, flags, payload)) = parse(datagram) else { return outcome };
+        let Some(mut wire) = WireData::decode(flags, payload) else { return outcome };
+        if let Some(ack) = wire.ack { self.apply_ack(ack); }
+        if let Some((base, entries)) = wire.ack_vector { self.apply_ack_vector(base, entries); }
+        let Some(data_seq) = wire.data_seq else { return outcome };
 
-        // Client ACK of our DATA: payload = OverheadSize value (1) + SeqNum (2 LE) +
-        // receivedTS (2) + sendAckTimeGap (2) + numDelayedAcks (1).
-        if flags & flags::ACK != 0 && flags & flags::ACKVEC == 0 {
-            if payload.len() >= 4 {
-                let ack = u16::from_le_bytes([payload[1], payload[2]]);
-                // Drop everything acked (seq16 semantics: ack is the next expected seq).
-                while let Some((&oldest, _)) = self.pending.iter().next() {
-                    if ack == oldest || seq16::after(ack, oldest) {
-                        self.pending.remove(&oldest);
-                        self.out_base = seq16::add(self.out_base, 1);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            outcome.transmit.extend(self.retransmit_all());
-            return outcome;
+        let Some(mut base) = self.receive_base.or(wire.ack_of_acks) else { return outcome };
+        if let Some(announced) = wire.ack_of_acks
+            && seq16::after(announced, base) && seq16::diff(announced, base) <= usize::from(consts::RECEIVE_WINDOW)
+        {
+            base = announced;
+            self.received.retain(|&seq| !seq16::after(base, seq));
         }
-
-        // Client DATA: payload = channel seq (u16 LE) + chunk.
-        if flags & flags::DATA != 0 {
-            if payload.len() < 2 {
+        let ahead = seq16::diff(data_seq, base);
+        if ahead >= usize::from(consts::RECEIVE_WINDOW) && ahead < 0x8000 { return outcome; }
+        if packet_type != packet_type::DUMMY {
+            let Some(channel) = read_u16(&mut wire.payload) else { return outcome };
+            let ahead = seq16::diff(channel, self.next_channel);
+            if channel == 0 || wire.payload.len() > usize::from(consts::MTU)
+                || (ahead >= usize::from(consts::RECEIVE_WINDOW) && ahead < 0x8000)
+            {
                 return outcome;
             }
-            let channel_seq = u16::from_le_bytes([payload[0], payload[1]]);
-            let chunk = payload[2..].to_vec();
-
-            if !self.client_seq_known {
-                self.client_seq_known = true;
-                self.next_client_seq = channel_seq;
+            if ahead < 0x8000 {
+                self.reorder.entry(channel).or_insert_with(|| wire.payload.to_vec());
             }
-            let ahead = seq16::diff(channel_seq, self.next_client_seq);
-            let behind = ahead >= 0x8000;
-            if behind {
-                // Retransmission of something we already delivered: re-ack it.
-                let ack = self.build_short_ack(self.next_client_seq);
-                outcome.transmit.push(ack);
-                return outcome;
+            while let Some(chunk) = self.reorder.remove(&self.next_channel) {
+                outcome.delivered.push(chunk);
+                self.next_channel = next_channel(self.next_channel);
             }
-            if ahead == 0 {
-                self.delivery.push_back(chunk);
-                self.next_client_seq = seq16::add(self.next_client_seq, 1);
-                // Drain any in-order chunks waiting in the reorder buffer.
-                while let Some((&seq, data)) = self.reorder.iter().next() {
-                    if seq == self.next_client_seq {
-                        self.delivery.push_back(data.clone());
-                        self.reorder.remove(&seq);
-                        self.next_client_seq = seq16::add(self.next_client_seq, 1);
-                    } else {
-                        break;
-                    }
-                }
-            } else if ahead < flags::WINDOW as usize && ahead < consts::RECEIVE_WINDOW as usize {
-                // Out of order: buffer for in-order delivery.
-                self.reorder.entry(channel_seq).or_insert(chunk);
-            } else {
-                // Beyond the window: drop.
-                return outcome;
-            }
-            // Cumulative short ACK: next expected sequence number.
-            let ack = self.build_short_ack(self.next_client_seq);
-            outcome.transmit.push(ack);
-            outcome.delivered = self.delivery.drain(..).collect();
-            return outcome;
         }
-
-        let _ = packet_type;
+        if ahead < 0x8000 { self.received.insert(data_seq); }
+        while self.received.remove(&base) { base = base.wrapping_add(1); }
+        self.receive_base = Some(base);
+        // Report only contiguous receipt. Gaps remain unacknowledged until the timer resends them.
+        outcome.transmit.push(short_ack(base.wrapping_sub(1)));
         outcome
     }
 
-    /// Packages a payload for reliable send: one datagram per call, tracked for
-    /// retransmission until the client acks its channel sequence number.
     pub fn send_data(&mut self, payload: &[u8]) -> Vec<u8> {
         let seq = self.out_seq;
-        self.out_seq = seq16::add(self.out_seq, 1);
-        let mut body = Vec::with_capacity(2 + payload.len());
-        body.extend_from_slice(&seq.to_le_bytes());
-        body.extend_from_slice(payload);
-        let d = build(packet_type::STANDARD, flags::DATA, &body);
-        self.pending.insert(seq, d.clone());
-        d
+        let base = self.pending.keys().copied().max_by_key(|&pending| seq16::diff(seq, pending)).unwrap_or(seq);
+        let dgram = data_datagram(seq, self.out_channel, base, payload);
+        self.out_seq = seq.wrapping_add(1);
+        self.out_channel = next_channel(self.out_channel);
+        self.pending.insert(seq, dgram.clone());
+        dgram
     }
 
-    /// Datagrams awaiting acknowledgement (for the retransmission timer).
-    pub fn unacked_count(&self) -> usize {
-        self.pending.len()
-    }
+    pub fn unacked_count(&self) -> usize { self.pending.len() }
 
-    /// Retransmits every unacked datagram (fixed-RTO policy; call on the timer).
-    pub fn retransmit_all(&mut self) -> Vec<Vec<u8>> {
-        self.pending.values().cloned().collect()
-    }
-
-    /// Builds the cumulative short ACK datagram for `next_expected`
-    /// (`v3_send_ack` in the reference: OVERHEADSIZE|ACK flags + SeqNum + timestamps).
-    pub fn build_short_ack(&self, next_expected: u16) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(10);
-        payload.push(10); // OverheadSize value (the parser skips this byte)
-        payload.extend_from_slice(&next_expected.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes()); // received timestamp
-        payload.extend_from_slice(&0u16.to_le_bytes()); // send ack time gap
-        payload.push(0u8); // num delayed acks (+ additions)
-        build(packet_type::STANDARD, flags::ACK | flags::OVERHEADSIZE, &payload)
-    }
+    pub fn retransmit_all(&self) -> Vec<Vec<u8>> { self.pending.values().cloned().collect() }
 }
 
+pub(crate) fn data_datagram(seq: u16, channel: u16, base: u16, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(9 + payload.len());
+    body.extend_from_slice(&[1, 20, 0]); // delayed ACK count and timeout (ms)
+    body.extend_from_slice(&base.to_le_bytes());
+    body.extend_from_slice(&seq.to_le_bytes());
+    body.extend_from_slice(&channel.to_le_bytes());
+    body.extend_from_slice(payload);
+    build(packet_type::STANDARD, flags::DATA | flags::NOACK | flags::DELAYACKINFO | flags::AOA, &body)
+}
 
+pub(crate) fn short_ack(last_received: u16) -> Vec<u8> {
+    let mut payload = [0u8; 8];
+    payload[..2].copy_from_slice(&last_received.to_le_bytes());
+    payload[7] = 10; // OverheadSize follows the ACK header.
+    build(packet_type::STANDARD, flags::ACK | flags::OVERHEADSIZE, &payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_style_optional_headers_and_distinct_sequences_deliver_in_order() {
+        let mut server = RdpUdp2Server::accepted(consts::MTU, 20);
+        let mut second = build(packet_type::STANDARD, flags::ACK | flags::DELAYACKINFO | flags::AOA | flags::DATA,
+            &[99, 0, 0, 0, 0, 0, 1, 7, 1, 20, 0, 220, 0, 221, 0, 2, 0, b'B']);
+        assert!(server.feed(&mut second).delivered.is_empty());
+        let mut first = data_datagram(220, 1, 220, b"A");
+        let outcome = server.feed(&mut first);
+        assert_eq!(outcome.delivered, vec![b"A".to_vec(), b"B".to_vec()]);
+        assert_eq!(outcome.transmit, vec![short_ack(221)]);
+    }
+
+    #[test]
+    fn selective_ack_leaves_the_missing_packet_in_the_send_window() {
+        let mut server = RdpUdp2Server::accepted(consts::MTU, 20);
+        let first = server.send_data(b"first");
+        server.send_data(b"second");
+        server.send_data(b"third");
+        let mut ack = build(packet_type::STANDARD, flags::ACKVEC, &[100, 0, 1, 0b0000110]);
+        server.feed(&mut ack);
+        assert_eq!(server.retransmit_all(), vec![first]);
+        server.feed(&mut short_ack(102));
+        assert_eq!(server.unacked_count(), 0);
+    }
+}

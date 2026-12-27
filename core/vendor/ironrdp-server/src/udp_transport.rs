@@ -24,7 +24,8 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use openssl::pkey::PKey;
@@ -40,77 +41,113 @@ use crate::rdpudp2::{build_syn_ack, consts, is_syn, parse_syn, RdpUdp2Server};
 // cookieHash matches, and only a TunnelCreateRequest echoing both.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ExpectedTunnel {
     request_id: u32,
     cookie: [u8; 16],
+    tunnel: Arc<Tunnel>,
 }
 
 static EXPECTED_TUNNEL: Mutex<Option<ExpectedTunnel>> = Mutex::new(None);
-
-/// True while a tunnel is fully established (SYN+TLS+TunnelCreate all done).
-static TUNNEL_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Server→client DVC payloads (EGFX) waiting for the tunnel loop to encrypt and
-/// send. `send_global` falls back to TCP (returns false) when the backlog exceeds
-/// [`GLOBAL_DVC_LIMIT_BYTES`].
-static GLOBAL_DVC: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
-static GLOBAL_DVC_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const GLOBAL_DVC_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+static LISTENING: AtomicBool = AtomicBool::new(false);
+const DVC_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(300);
 
-/// Client→server DVC payloads (EGFX acks etc.) received over the tunnel, to be
-/// injected into the session's DRDYNVC processor by `server.rs`.
-static INBOUND_DVC: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
-
-/// Whether the established tunnel can carry DVC traffic right now.
-pub fn tunnel_ready() -> bool {
-    TUNNEL_READY.load(std::sync::atomic::Ordering::Relaxed)
+#[derive(Debug, Default, PartialEq, Eq, Copy, Clone)]
+pub(crate) enum TunnelState {
+    #[default]
+    Connecting,
+    Ready,
+    Closed,
 }
 
-/// Queues server→client DVC data (EGFX) for the tunnel. Returns Ok(()) when
-/// queued; Err(data) hands the frame back for TCP fallback when the tunnel is
-/// not ready or the backlog exceeds the limit.
-pub fn send_global(data: Vec<u8>) -> Result<(), Vec<u8>> {
-    if !tunnel_ready() {
-        return Err(data);
-    }
-    let add = data.len();
-    let mut q = match GLOBAL_DVC.lock() {
-        Ok(q) => q,
-        Err(_) => return Err(data),
-    };
-    if GLOBAL_DVC_BYTES.load(std::sync::atomic::Ordering::Relaxed) + add > GLOBAL_DVC_LIMIT_BYTES {
-        return Err(data); // tunnel backing up → TCP fallback
-    }
-    q.push_back(data);
-    GLOBAL_DVC_BYTES.fetch_add(add, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
+#[derive(Default)]
+struct TunnelQueues {
+    state: TunnelState,
+    outbound: VecDeque<Vec<u8>>,
+    outbound_bytes: usize,
+    inbound: Vec<Vec<u8>>,
+    inbound_bytes: usize,
 }
 
-/// Drains tunnel-received client→server DVC payloads for DVC-layer injection.
-pub fn take_inbound_dvc() -> Vec<Vec<u8>> {
-    match INBOUND_DVC.lock() {
-        Ok(mut q) => q.drain(..).collect(),
-        Err(_) => Vec::new(),
+#[derive(Default)]
+pub(crate) struct Tunnel(Mutex<TunnelQueues>);
+
+impl Tunnel {
+    pub(crate) fn state(&self) -> TunnelState {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).state
+    }
+
+    pub(crate) fn mark_ready(&self) -> Result<(), String> {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.state != TunnelState::Connecting {
+            return Err("UDP tunnel is no longer connecting".into());
+        }
+        queue.state = TunnelState::Ready;
+        Ok(())
+    }
+
+    pub(crate) fn close(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = TunnelQueues {
+            state: TunnelState::Closed,
+            ..Default::default()
+        };
+    }
+
+    /// Enqueue all raw DVC fragments of one graphics update, or reject the whole update.
+    pub(crate) fn send(&self, packets: Vec<Vec<u8>>) -> bool {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let size: usize = packets.iter().map(Vec::len).sum();
+        if queue.state != TunnelState::Ready || size > DVC_LIMIT_BYTES - queue.outbound_bytes {
+            return false;
+        }
+        queue.outbound_bytes += size;
+        queue.outbound.extend(packets);
+        true
+    }
+
+    pub(crate) fn take_outbound(&self) -> Vec<Vec<u8>> {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while bytes < 128 * 1024 {
+            let Some(packet) = queue.outbound.pop_front() else { break };
+            bytes += packet.len();
+            batch.push(packet);
+        }
+        queue.outbound_bytes -= bytes;
+        batch
+    }
+
+    pub(crate) fn take_inbound(&self) -> Vec<Vec<u8>> {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        queue.inbound_bytes = 0;
+        std::mem::take(&mut queue.inbound)
+    }
+
+    fn push_inbound(&self, packet: Vec<u8>) -> Result<(), String> {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.state != TunnelState::Ready || packet.len() > DVC_LIMIT_BYTES - queue.inbound_bytes {
+            return Err("unexpected UDP data or inbound queue overflow".into());
+        }
+        queue.inbound_bytes += packet.len();
+        queue.inbound.push(packet);
+        Ok(())
     }
 }
 
-fn push_inbound_dvc(chunk: Vec<u8>) {
-    if let Ok(mut q) = INBOUND_DVC.lock() {
-        q.push_back(chunk);
-    }
+pub(crate) fn listener_ready() -> bool {
+    LISTENING.load(Ordering::Acquire)
 }
 
-/// Called by `server.rs` right before it writes the Multitransport Request PDU.
-pub fn expect_tunnel(request_id: u32, cookie: [u8; 16]) {
-    if let Ok(mut e) = EXPECTED_TUNNEL.lock() {
-        *e = Some(ExpectedTunnel { request_id, cookie });
+/// Publish the offer for the active TCP session. Replacing it cancels the old tunnel and queues.
+pub(crate) fn expect_tunnel(request_id: u32, cookie: [u8; 16]) -> Arc<Tunnel> {
+    let tunnel = Arc::new(Tunnel::default());
+    let mut expected = EXPECTED_TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = expected.replace(ExpectedTunnel { request_id, cookie, tunnel: Arc::clone(&tunnel) }) {
+        previous.tunnel.close();
     }
-}
-
-fn current_expected_tunnel() -> Option<ExpectedTunnel> {
-    EXPECTED_TUNNEL.lock().ok().and_then(|e| *e)
+    tunnel
 }
 
 // ---------------------------------------------------------------------------
@@ -140,12 +177,13 @@ impl TunnelServer {
         let ctx = build_tls_context(&cert_der, &key_der)?;
         let socket =
             UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("bind {port}/udp: {e}"))?;
-        socket.set_nonblocking(true).ok();
+        socket.set_nonblocking(true).map_err(|e| e.to_string())?;
 
         std::thread::Builder::new()
             .name("clawrdp-udp".into())
             .spawn(move || accept_loop(socket, ctx))
             .map_err(|e| format!("spawn: {e}"))?;
+        LISTENING.store(true, Ordering::Release);
         info!(port, "UDP tunnel listener started (MS-RDPEMT: RDPUDP2 + TLS)");
         Ok(())
     }
@@ -155,14 +193,8 @@ fn accept_loop(socket: UdpSocket, ctx: SslContext) {
     loop {
         match run_tunnel(&socket, &ctx) {
             Ok(()) => info!("UDP tunnel ended normally"),
-            Err(e) => debug!(error = %e, "UDP tunnel ended"),
+            Err(e) => info!(error = %e, "UDP tunnel ended"),
         }
-        // Graphics/DVC immediately fall back to TCP while no tunnel is up.
-        TUNNEL_READY.store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut q) = GLOBAL_DVC.lock() {
-            q.clear();
-        }
-        GLOBAL_DVC_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -170,13 +202,19 @@ fn accept_loop(socket: UdpSocket, ctx: SslContext) {
 /// Waits for a SYN whose cookieHash matches the expected tunnel, answers the
 /// SYNACK and drives the tunnel to completion. Blocks until the tunnel ends.
 fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
-    // -- Phase 0: wait until we have announced a Multitransport Request on TCP.
     let expected = loop {
-        match current_expected_tunnel() {
-            Some(e) => break e,
-            None => std::thread::sleep(Duration::from_millis(300)),
+        let candidate = EXPECTED_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(expected) = candidate.filter(|expected| expected.tunnel.state() == TunnelState::Connecting) {
+            break expected;
         }
+        std::thread::sleep(Duration::from_millis(20));
     };
+    let result = run_expected_tunnel(socket, ctx, &expected);
+    expected.tunnel.close();
+    result
+}
+
+fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &ExpectedTunnel) -> Result<(), String> {
     let digest = openssl::hash::hash(openssl::hash::MessageDigest::sha256(), &expected.cookie)
         .map_err(|e| format!("sha256: {e}"))?;
     let mut expected_hash = [0u8; 32];
@@ -185,8 +223,8 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
     // -- Phase 1: wait for the client's plaintext SYN and validate it.
     let started = Instant::now();
     let (peer, syn_bytes, syn) = loop {
-        if started.elapsed() > Duration::from_secs(30) {
-            return Err("no SYN received within 30s".into());
+        if expected.tunnel.state() == TunnelState::Closed || started.elapsed() > Duration::from_secs(20) {
+            return Err("UDP SYN wait canceled or timed out".into());
         }
         let mut buf = [0u8; 2048];
         let (n, peer) = match socket.recv_from(&mut buf) {
@@ -225,7 +263,7 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
     .ok_or("SYN not buildable")?;
     socket.send_to(&synack, peer).map_err(|e| format!("send SYNACK: {e}"))?;
 
-    let mut rudp = RdpUdp2Server::accepted(mtu, consts::RECEIVE_WINDOW);
+    let mut rudp = RdpUdp2Server::accepted(mtu, syn.peer_window.clamp(1, consts::RECEIVE_WINDOW));
     let handshake_started = Instant::now();
     let mut next_retransmit = handshake_started + RETRANSMIT_INTERVAL;
 
@@ -252,7 +290,7 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
             &mut next_retransmit,
             Duration::from_millis(100),
         )?;
-        if handshake_started.elapsed() > Duration::from_secs(20) {
+        if expected.tunnel.state() == TunnelState::Closed || handshake_started.elapsed() > Duration::from_secs(20) {
             return Err("TLS handshake timeout (RDPEMT_SETUP_TIMEOUT)".into());
         }
     }
@@ -263,43 +301,34 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
     let mut pdu_buf: Vec<u8> = Vec::new();
     let mut create_done = false;
     let mut last_rx = Instant::now();
+    let mut last_send_progress = Instant::now();
+    let mut logged_data = false;
+    let mut sent_dvc = false;
+    let drop_marker = std::env::var_os("CLAWRDP_UDP_TEST_DROP_FILE").map(std::path::PathBuf::from);
     loop {
-        // Server→client DVC (EGFX) queued by the session: frame into
-        // RDP_TUNNEL_DATA PDUs and write through TLS (the tunnel payload is
-        // TLS-protected per [MS-RDPEMT]; never send plaintext).
-        if TUNNEL_READY.load(std::sync::atomic::Ordering::Relaxed) {
-            let batch: Vec<Vec<u8>> = {
-                let mut taken = Vec::new();
-                let mut taken_bytes = 0usize;
-                if let Ok(mut q) = GLOBAL_DVC.lock() {
-                    while let Some(item) = q.pop_front() {
-                        taken_bytes += item.len();
-                        taken.push(item);
-                        if taken_bytes > 128 * 1024 {
-                            break;
-                        }
-                    }
-                }
-                GLOBAL_DVC_BYTES.fetch_sub(taken_bytes, std::sync::atomic::Ordering::Relaxed);
-                taken
-            };
-            for data in &batch {
-                let mut offset = 0usize;
-                while offset < data.len() {
-                    let n = (data.len() - offset).min(60000);
-                    let mut frame_pdu = Vec::with_capacity(RDPTUNNEL_HEADER_LENGTH + n);
-                    frame_pdu.push(RDPTUNNEL_ACTION_DATA);
-                    frame_pdu.extend_from_slice(&(n as u16).to_le_bytes());
-                    frame_pdu.push(RDPTUNNEL_HEADER_LENGTH as u8);
-                    frame_pdu.extend_from_slice(&data[offset..offset + n]);
-                    offset += n;
-                    tls.write_all(&frame_pdu).map_err(|e| format!("TLS write DVC: {e}"))?;
-                }
+        if expected.tunnel.state() == TunnelState::Closed {
+            return Err("UDP tunnel canceled".into());
+        }
+        if logged_data && drop_marker.as_ref().is_some_and(|path| path.is_file()) {
+            return Err("test requested UDP tunnel disconnect".into());
+        }
+        if create_done && tls.get_ref().outbound.is_empty() {
+            for packet in expected.tunnel.take_outbound() {
+                // A tunnel DATA PDU carries a single unwrapped DVC PDU.
+                let mut pdu = Vec::with_capacity(RDPTUNNEL_HEADER_LENGTH + packet.len());
+                pdu.push(RDPTUNNEL_ACTION_DATA);
+                pdu.extend_from_slice(&u16::try_from(packet.len()).map_err(|_| "DVC PDU too large")?.to_le_bytes());
+                pdu.push(RDPTUNNEL_HEADER_LENGTH as u8);
+                pdu.extend_from_slice(&packet);
+                tls.write_all(&pdu).map_err(|e| format!("TLS write DVC: {e}"))?;
+                sent_dvc = true;
             }
-            if !batch.is_empty() {
-                tls.flush().map_err(|e| format!("flush: {e}"))?;
-                flush_outbound(socket, peer, &mut rudp, tls.get_mut());
-            }
+            tls.flush().map_err(|e| format!("flush: {e}"))?;
+        }
+        let sent = flush_outbound(socket, peer, &mut rudp, tls.get_mut());
+        if sent > 0 && sent_dvc && !logged_data {
+            info!(%peer, request_id = expected.request_id, "UDP tunnel sent DVC data to peer");
+            logged_data = true;
         }
 
         let mut buf = [0u8; 4096];
@@ -309,7 +338,7 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
                 pdu_buf.extend_from_slice(&buf[..n]);
                 process_tunnel_pdus(
                     &mut pdu_buf,
-                    &expected,
+                    expected,
                     &mut create_done,
                     |resp| {
                         tls.ssl_write(resp)
@@ -324,6 +353,7 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
             Err(e) => return Err(format!("TLS read failed: {e}")),
         }
 
+        let pending_before = rudp.unacked_count();
         // Deliver any datagrams that arrived while we processed TLS.
         if pump_socket(
             socket,
@@ -336,6 +366,11 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
             last_rx = Instant::now();
         }
 
+        if rudp.unacked_count() == 0 || rudp.unacked_count() < pending_before {
+            last_send_progress = Instant::now();
+        } else if last_send_progress.elapsed() > Duration::from_secs(3) {
+            return Err("UDP tunnel delivery timeout (no ACK progress)".into());
+        }
         if last_rx.elapsed() > Duration::from_secs(30) {
             return Err("idle timeout".into());
         }
@@ -381,7 +416,7 @@ fn process_tunnel_pdus(
         match action {
             RDPTUNNEL_ACTION_CREATEREQUEST => {
                 // requestId u32 + reserved u32 + securityCookie 16B
-                if payload.len() < 8 + 16 {
+                if *create_done || payload.len() != 8 + 16 {
                     return Err("TunnelCreateRequest too short".into());
                 }
                 let request_id =
@@ -404,14 +439,14 @@ fn process_tunnel_pdus(
                     return Err("TunnelCreateRequest requestId/cookie mismatch".into());
                 }
                 *create_done = true;
-                TUNNEL_READY.store(true, std::sync::atomic::Ordering::Relaxed);
-                info!("UDP tunnel established (create validated) — EGFX now routes here");
+                expected.tunnel.mark_ready()?;
+                info!(request_id, "UDP tunnel established; waiting for Soft-Sync");
             }
             RDPTUNNEL_ACTION_DATA => {
                 // DVC PDU from the client (EGFX acks etc.) → injected into the
                 // session's DRDYNVC processor by server.rs.
                 if !payload.is_empty() {
-                    push_inbound_dvc(payload);
+                    expected.tunnel.push_inbound(payload)?;
                 }
             }
             other => {
@@ -491,11 +526,16 @@ fn flush_outbound(
     peer: SocketAddr,
     rudp: &mut RdpUdp2Server,
     io: &mut TunnelIo,
-) {
-    while let Some(piece) = io.outbound.pop_front() {
+) -> usize {
+    let mut sent = 0;
+    while rudp.unacked_count() < usize::from(rudp.peer_window) {
+        let Some(piece) = io.outbound.pop_front() else { break };
         let dgram = rudp.send_data(&piece);
-        socket.send_to(&dgram, peer).ok();
+        if socket.send_to(&dgram, peer).is_ok() {
+            sent += 1;
+        }
     }
+    sent
 }
 
 /// Polls the peer for up to `wait` and drives the tunnel's persistent retransmission timer.
@@ -543,7 +583,7 @@ fn pump_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rdpudp2::seq16;
+    use crate::rdpudp2::{data_datagram, seq16, short_ack};
     use std::net::{SocketAddr, UdpSocket};
 
     #[test]
@@ -646,15 +686,9 @@ mod tests {
 
     impl MiniClient {
         fn send_data(&mut self, payload: &[u8]) {
-            let mut body = Vec::with_capacity(2 + payload.len());
-            body.extend_from_slice(&self.out_seq.to_le_bytes());
+            let seq = self.out_seq;
             self.out_seq = seq16::add(self.out_seq, 1);
-            body.extend_from_slice(payload);
-            let d = crate::rdpudp2::build(
-                crate::rdpudp2::packet_type::STANDARD,
-                crate::rdpudp2::flags::DATA,
-                &body,
-            );
+            let d = data_datagram(seq, seq, 1, payload);
             self.socket.send_to(&d, self.peer).unwrap();
         }
 
@@ -673,24 +707,15 @@ mod tests {
                         if ptype != crate::rdpudp2::packet_type::STANDARD {
                             continue;
                         }
-                        if flags & crate::rdpudp2::flags::DATA != 0 && payload.len() >= 2 {
-                            let seq = u16::from_le_bytes([payload[0], payload[1]]);
+                        if flags & crate::rdpudp2::flags::DATA != 0 && payload.len() >= 9 {
+                            assert_eq!(flags & (crate::rdpudp2::flags::AOA | crate::rdpudp2::flags::DELAYACKINFO),
+                                crate::rdpudp2::flags::AOA | crate::rdpudp2::flags::DELAYACKINFO);
+                            let seq = u16::from_le_bytes([payload[5], payload[6]]);
                             if seq == self.in_next {
                                 self.in_next = seq16::add(self.in_next, 1);
-                                self.inbox.extend_from_slice(&payload[2..]);
+                                self.inbox.extend_from_slice(&payload[9..]);
                             }
-                            // cumulative short ACK
-                            let mut ack = Vec::new();
-                            ack.push(10u8);
-                            ack.extend_from_slice(&self.in_next.to_le_bytes());
-                            ack.extend_from_slice(&0u16.to_le_bytes());
-                            ack.extend_from_slice(&0u16.to_le_bytes());
-                            ack.push(0u8);
-                            let d = crate::rdpudp2::build(
-                                crate::rdpudp2::packet_type::STANDARD,
-                                crate::rdpudp2::flags::ACK | crate::rdpudp2::flags::OVERHEADSIZE,
-                                &ack,
-                            );
+                            let d = short_ack(self.in_next.wrapping_sub(1));
                             self.socket.send_to(&d, self.peer).unwrap();
                             return true;
                         }
@@ -745,9 +770,10 @@ mod tests {
 
         let request_id: u32 = 77_1234;
         let cookie: [u8; 16] = *b"clawrdp-testckey";
-        expect_tunnel(request_id, cookie);
+        let tunnel = expect_tunnel(request_id, cookie);
 
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
         let server_addr = server.local_addr().unwrap();
 
         let srv_thread = std::thread::spawn(move || {
@@ -828,9 +854,9 @@ mod tests {
         // Phase 4: DVC routing.
         // Server→client: queue an "EGFX frame" and expect it inside a
         // RDP_TUNNEL_DATA PDU (TLS-decrypted).
-        assert!(tunnel_ready(), "tunnel marked ready after CREATE");
+        assert_eq!(tunnel.state(), TunnelState::Ready);
         let frame = b"egfx-frame-payload".to_vec();
-        send_global(frame.clone()).expect("frame queued");
+        assert!(tunnel.send(vec![frame.clone()]));
         let deadline = Instant::now() + Duration::from_secs(5);
         let dvc_payload = loop {
             let mut rbuf = [0u8; 4096];
@@ -874,7 +900,7 @@ mod tests {
         tls.flush().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let inbound = loop {
-            let v = take_inbound_dvc();
+            let v = tunnel.take_inbound();
             if !v.is_empty() {
                 break v;
             }
@@ -886,7 +912,7 @@ mod tests {
         println!("MS-RDPEMT tunnel E2E PASS");
         drop(tls);
         drop(client_io);
-        // Do NOT join: the thread runs accept_loop forever (it keeps serving new
-        // tunnels); the process exits when the test ends.
+        tunnel.close();
+        srv_thread.join().unwrap();
     }
 }

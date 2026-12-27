@@ -30,6 +30,7 @@ pub struct Acceptor {
     io_channel_id: u16,
     user_channel_id: u16,
     message_channel_id: Option<u16>,
+    reliable_udp: bool,
     desktop_size: DesktopSize,
     keyboard_layout: u32,
     server_capabilities: Vec<CapabilitySet>,
@@ -87,6 +88,8 @@ pub struct AcceptorResult {
     /// per section 2.2.14, multitransport bootstrap, heartbeat) are sent on this
     /// channel. `None` when the client did not request it.
     pub message_channel_id: Option<u16>,
+    /// Both endpoints advertised reliable UDP and Soft-Sync in GCC.
+    pub reliable_udp: bool,
     pub reactivation: bool,
     /// Keyboard layout identifier (KLID) announced by the client in its GCC
     /// Client Core Data (section 2.2.1.3.2, `keyboardLayout`).
@@ -120,6 +123,7 @@ impl Acceptor {
             user_channel_id: USER_CHANNEL_ID,
             io_channel_id: IO_CHANNEL_ID,
             message_channel_id: None,
+            reliable_udp: false,
             desktop_size,
             keyboard_layout: 0,
             server_capabilities: capabilities,
@@ -164,6 +168,10 @@ impl Acceptor {
         self.honor_client_desktop_size = honor;
     }
 
+    pub fn enable_reliable_udp(&mut self) {
+        self.reliable_udp = true;
+    }
+
     pub fn new_deactivation_reactivation(
         mut consumed: Acceptor,
         static_channels: StaticChannelSet,
@@ -192,6 +200,7 @@ impl Acceptor {
             user_channel_id: consumed.user_channel_id,
             io_channel_id: consumed.io_channel_id,
             message_channel_id: consumed.message_channel_id,
+            reliable_udp: consumed.reliable_udp,
             desktop_size,
             keyboard_layout: consumed.keyboard_layout,
             server_capabilities: consumed.server_capabilities,
@@ -254,6 +263,7 @@ impl Acceptor {
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
                 message_channel_id: self.message_channel_id,
+                reliable_udp: self.reliable_udp,
                 keyboard_layout: self.keyboard_layout,
                 reactivation: self.reactivation,
                 credentials: self.received_credentials.take(),
@@ -575,6 +585,8 @@ impl Sequence for Acceptor {
                     })
                     .collect();
 
+                self.reliable_udp &= client_wants_message_channel
+                    && gcc_blocks.multi_transport_channel.is_some_and(|data| data.flags.contains(reliable_udp_flags()));
                 if client_wants_message_channel {
                     // Allocate the message channel ID after the I/O channel and
                     // any static virtual channels. It is advertised in Server
@@ -613,6 +625,7 @@ impl Sequence for Acceptor {
                     requested_protocol,
                     skip_channel_join,
                     self.message_channel_id,
+                    self.reliable_udp,
                 );
 
                 let settings_response = mcs::ConnectResponse {
@@ -907,12 +920,17 @@ impl Sequence for Acceptor {
     }
 }
 
+fn reliable_udp_flags() -> gcc::MultiTransportFlags {
+    gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP
+}
+
 fn create_gcc_blocks(
     io_channel: u16,
     channel_ids: Vec<u16>,
     requested: SecurityProtocol,
     skip_channel_join: bool,
     message_channel_id: Option<u16>,
+    reliable_udp: bool,
 ) -> gcc::ServerGccBlocks {
     gcc::ServerGccBlocks {
         core: gcc::ServerCoreData {
@@ -931,13 +949,7 @@ fn create_gcc_blocks(
         message_channel: message_channel_id.map(|id| gcc::ServerMessageChannelData {
             mcs_message_channel_id: id,
         }),
-        // multiTransportChannelData: intentionally NOT advertised by default.
-        // Incident 2026-12-27: advertising SOFT_SYNC_TCP_TO_UDP plus a Multitransport
-        // Request froze real mstsc clients whose network path can't carry UDP back
-        // (SNAT/NAS relay): white screen, frozen window. Re-enable together with
-        // send_multitransport_request (gated on CLAWRDP_RDP_UDP=1) only after the
-        // interop is proven on the target network path.
-        multi_transport_channel: None,
+        multi_transport_channel: reliable_udp.then(|| gcc::MultiTransportChannelData { flags: reliable_udp_flags() }),
     }
 }
 

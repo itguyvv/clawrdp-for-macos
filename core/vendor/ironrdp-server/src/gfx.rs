@@ -94,14 +94,14 @@ impl DvcServerProcessor for GfxDvcBridge {}
 #[derive(Debug)]
 pub enum EgfxServerMessage {
     /// Pre-encoded DVC messages from `GraphicsPipelineServer::drain_output()`.
-    SendMessages { messages: Vec<SvcMessage> },
+    SendMessages { channel_id: u32, messages: Vec<SvcMessage> },
 }
 
 impl core::fmt::Display for EgfxServerMessage {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::SendMessages { messages } => {
-                write!(f, "SendMessages(count={})", messages.len())
+            Self::SendMessages { channel_id, messages } => {
+                write!(f, "SendMessages(channel={channel_id}, count={})", messages.len())
             }
         }
     }

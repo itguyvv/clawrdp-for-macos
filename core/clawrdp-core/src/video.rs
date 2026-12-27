@@ -923,6 +923,7 @@ impl VideoSession {
             ) {
                 Ok(messages) => {
                     let _ = sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+                        channel_id,
                         messages,
                     }));
                 }

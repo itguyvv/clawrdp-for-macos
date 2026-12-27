@@ -42,7 +42,11 @@ use crate::display::{DisplayUpdate, RdpServerDisplay};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
 use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 #[cfg(feature = "egfx")]
-use crate::gfx::{EgfxServerMessage, GfxServerFactory};
+use crate::gfx::{EgfxServerMessage, GfxDvcBridge, GfxServerFactory};
+#[cfg(feature = "egfx")]
+use ironrdp_svc::SvcMessage;
+#[cfg(feature = "egfx")]
+use crate::soft_sync::{self, GraphicsTransport};
 use crate::handler::RdpServerInputHandler;
 use crate::rdpei::RdpeiServer;
 use crate::{SoundServerFactory, builder, capabilities};
@@ -511,6 +515,8 @@ pub struct RdpServer {
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     #[cfg(feature = "egfx")]
     gfx_handle: Option<crate::gfx::GfxServerHandle>,
+    #[cfg(feature = "egfx")]
+    udp_graphics: Option<GraphicsTransport>,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: Option<Credentials>,
@@ -576,15 +582,100 @@ enum RunState {
     DeactivationReactivation { desktop_size: DesktopSize },
 }
 
-/// 16 cookie bytes derived from a time seed (binding tag, not a secret).
-fn security_chunk_iter(seed: u64) -> impl Iterator<Item = u8> {
-    let mut state = seed ^ 0xa5a5_5a5a_dead_beef;
-    std::iter::from_fn(move || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        Some((state >> 33) as u8)
-    })
+#[cfg(all(test, feature = "egfx"))]
+mod udp_graphics_tests {
+    use super::*;
+    use ironrdp_dvc::pdu::{
+        CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
+        DrdynvcServerPdu,
+    };
+    use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitySet as GfxCapability};
+    use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
+
+    struct TestPipeline;
+    impl GraphicsPipelineHandler for TestPipeline {
+        fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
+        fn on_ready(&mut self, _: &GfxCapability) {}
+    }
+
+    struct TestFactory;
+    impl ServerEventSender for TestFactory {
+        fn set_sender(&mut self, _: mpsc::UnboundedSender<ServerEvent>) {}
+    }
+    impl GfxServerFactory for TestFactory {
+        fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> { Box::new(TestPipeline) }
+        fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, crate::gfx::GfxServerHandle)> {
+            let handle = Arc::new(std::sync::Mutex::new(GraphicsPipelineServer::new(self.build_gfx_handler())));
+            Some((GfxDvcBridge::new(Arc::clone(&handle)), handle))
+        }
+    }
+
+    fn client_svc(payload: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::from(u32::try_from(payload.len()).unwrap().to_le_bytes());
+        packet.extend_from_slice(&3u32.to_le_bytes()); // FIRST | LAST
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    async fn read_tcp_dvc(reader: &mut TokioFramed<tokio::io::DuplexStream>) -> Vec<u8> {
+        let (_, bytes) = tokio::time::timeout(Duration::from_secs(1), reader.read_pdu()).await.unwrap().unwrap();
+        let X224(message) = decode::<X224<mcs::McsMessage<'_>>>(&bytes).unwrap();
+        let mcs::McsMessage::SendDataIndication(data) = message else { panic!("expected DRDYNVC message") };
+        data.user_data[8..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn soft_sync_routes_raw_dvc_and_loss_reopens_graphics_over_tcp() {
+        let mut server = RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0)).with_no_security().with_no_input().with_no_display()
+            .with_gfx_factory(Some(Box::new(TestFactory))).build();
+        let (bridge, handle) = TestFactory.build_server_with_handle().unwrap();
+        server.gfx_handle = Some(handle);
+        let mut drdynvc = dvc::DrdynvcServer::new().with_dynamic_channel(bridge);
+        drdynvc.process(&encode_vec(&DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V2))).unwrap()).unwrap();
+        drdynvc.process(&encode_vec(&DrdynvcClientPdu::Create(CreateResponsePdu::new(0, CreationStatus::OK))).unwrap()).unwrap();
+        let channel_type = core::any::TypeId::of::<dvc::DrdynvcServer>();
+        server.static_channels.insert(drdynvc);
+        server.static_channels.attach_channel_id(channel_type, 1006);
+
+        let tunnel = Arc::new(crate::udp_transport::Tunnel::default());
+        tunnel.mark_ready().unwrap();
+        let mut transport = GraphicsTransport::new(42, Arc::clone(&tunnel));
+        transport.confirm_tunnel(42, 0);
+        server.udp_graphics = Some(transport);
+        let (read, write) = tokio::io::duplex(8192);
+        let mut read = TokioFramed::new(read);
+        let mut write = TokioFramed::new(write);
+
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert_eq!(read_tcp_dvc(&mut read).await, soft_sync::request(0));
+        assert!(server.handle_graphics_transport_pdu(&client_svc(&[0x90, 0, 1, 0, 0, 0, 1, 0, 0, 0])));
+        let packet = vec![0x30, 0, 0x7f];
+        let mut events = vec![ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+            channel_id: 0, messages: vec![SvcMessage::from(packet.clone())],
+        })];
+        server.dispatch_server_events(&mut events, &mut write, 1002, None).await.unwrap();
+        assert_eq!(tunnel.take_outbound(), vec![packet.clone()]);
+
+        tunnel.close();
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert_eq!(read_tcp_dvc(&mut read).await, [0x40, 0]);
+        let tcp_create = read_tcp_dvc(&mut read).await;
+        let DrdynvcServerPdu::Create(create) = decode(&tcp_create).unwrap() else { panic!("expected new EGFX DVC") };
+        let new_channel = create.channel_id();
+        assert_ne!(new_channel, 0);
+        assert!(server.handle_graphics_transport_pdu(&client_svc(&packet)));
+
+        let drdynvc = server.get_svc_processor::<dvc::DrdynvcServer>().unwrap();
+        drdynvc.process(&encode_vec(&DrdynvcClientPdu::Create(CreateResponsePdu::new(new_channel, CreationStatus::OK))).unwrap()).unwrap();
+        let packet = vec![0x30, u8::try_from(new_channel).unwrap(), 0x7e];
+        let mut events = vec![ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+            channel_id: new_channel, messages: vec![SvcMessage::from(packet.clone())],
+        })];
+        server.dispatch_server_events(&mut events, &mut write, 1002, None).await.unwrap();
+        assert_eq!(read_tcp_dvc(&mut read).await, packet);
+        assert!(tunnel.take_outbound().is_empty());
+    }
 }
 
 impl RdpServer {
@@ -626,6 +717,8 @@ impl RdpServer {
             gfx_factory,
             #[cfg(feature = "egfx")]
             gfx_handle: None,
+            #[cfg(feature = "egfx")]
+            udp_graphics: None,
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             creds: None,
@@ -899,6 +992,8 @@ impl RdpServer {
         // here also covers backends that share an externally-created Arc via
         // `set_display_suppressed_handle()`.
         self.display_suppressed.store(false, Ordering::Relaxed);
+        #[cfg(feature = "egfx")]
+        { self.udp_graphics = None; }
 
         let framed = TokioFramed::new(stream);
 
@@ -906,6 +1001,10 @@ impl RdpServer {
         let capabilities = capabilities::capabilities(&self.opts, size);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
         acceptor.set_honor_client_desktop_size(self.opts.honor_client_desktop_size);
+        #[cfg(feature = "egfx")]
+        if self.gfx_factory.is_some() && crate::udp_transport::listener_ready() {
+            acceptor.enable_reliable_udp();
+        }
 
         self.attach_channels(&mut acceptor);
 
@@ -983,7 +1082,10 @@ impl RdpServer {
             )?;
         }
 
-        let framed = self.accept_finalize(framed, acceptor).await?;
+        let finalized = self.accept_finalize(framed, acceptor).await;
+        #[cfg(feature = "egfx")]
+        { self.udp_graphics = None; }
+        let framed = finalized?;
         debug!("Shutting down {}", shutdown_label);
         let (mut inner, _) = framed.into_inner();
         if let Err(e) = inner.shutdown().await {
@@ -1319,30 +1421,26 @@ impl RdpServer {
                 },
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
-                    EgfxServerMessage::SendMessages { messages } => {
+                    EgfxServerMessage::SendMessages { channel_id, messages } => {
+                        if let Some(udp) = &self.udp_graphics {
+                            if self.egfx_channel() != Some(channel_id) {
+                                // The old channel can still have producer events queued. A new
+                                // graphics channel starts with a fresh surface and keyframe.
+                                continue;
+                            }
+                            if udp.outgoing_udp() == Some(channel_id) {
+                                let packets = messages.iter().map(SvcMessage::encode_unframed_pdu)
+                                    .collect::<core::result::Result<Vec<_>, _>>()?;
+                                if !udp.tunnel.send(packets) {
+                                    self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                                }
+                                continue;
+                            }
+                        }
                         let drdynvc_channel_id = self
                             .get_channel_id_by_type::<dvc::DrdynvcServer>()
                             .context("DRDYNVC channel not found")?;
                         let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
-                        // P4: route EGFX through the UDP tunnel when it is ready.
-                        // mstsc demuxes DVC PDUs by channel id from BOTH transports
-                        // ([MS-RDPBCGR] 5.4.4); moving the whole EGFX channel keeps
-                        // its per-channel ordering intact. Backlog or tunnel loss
-                        // falls back to TCP for that frame.
-                        if crate::udp_transport::tunnel_ready() {
-                            match crate::udp_transport::send_global(data) {
-                                Ok(()) => {
-                                    debug!("EGFX frame routed via UDP tunnel");
-                                    continue;
-                                }
-                                Err(back) => {
-                                    // tunnel refused it — send the returned frame
-                                    // over TCP instead
-                                    writer.write_all(&back).await?;
-                                    continue;
-                                }
-                            }
-                        }
                         writer.write_all(&data).await?;
                     }
                 },
@@ -1384,75 +1482,118 @@ impl RdpServer {
         Ok(RunState::Continue)
     }
 
-    /// Sends an Initiate Multitransport Request PDU (reliable RDPEUDP2 transport).
-    /// Per [MS-RDPBCGR] 5.4.1 this PDU rides the **message channel** (like
-    /// auto-detect), NOT the I/O channel — an I/O-channel delivery is a protocol
-    /// violation for mstsc ("Because of a protocol error ..."). Best-effort: a
-    /// client that doesn't support it just ignores the unknown PDU.
-    async fn send_multitransport_request<W: FramedWrite>(
-        writer: &mut Framed<W>,
-        message_channel_id: Option<u16>,
+    #[cfg(feature = "egfx")]
+    fn egfx_channel(&self) -> Option<u32> {
+        self.gfx_handle.as_ref()?.lock().ok()?.channel_id()
+    }
+
+    #[cfg(feature = "egfx")]
+    async fn start_udp_graphics(
+        &mut self,
+        writer: &mut impl FramedWrite,
+        message_channel_id: u16,
         user_channel_id: u16,
-    ) {
-        // Without a negotiated message channel the client doesn't expect
-        // multitransport PDUs at all.
-        let Some(message_channel_id) = message_channel_id else {
-            debug!("no message channel negotiated; skipping Multitransport Request");
-            return;
-        };
+    ) -> Result<()> {
         use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 
-        // Generate the binding tags here so the TCP PDU and the UDP tunnel
-        // validate against the exact same values.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let request_id = (nanos ^ (nanos >> 17)) as u32 | 1;
-        let mut security_cookie = [0u8; 16];
-        for (i, b) in security_chunk_iter(nanos).into_iter().take(16).enumerate() {
-            security_cookie[i] = b;
-        }
-        // The UDP tunnel validates the client's SYN cookieHash and TunnelCreate
-        // against these values.
-        crate::udp_transport::expect_tunnel(request_id, security_cookie);
-
+        let mut request_id_bytes = [0; 4];
+        let mut security_cookie = [0; 16];
+        openssl::rand::rand_bytes(&mut request_id_bytes)?;
+        openssl::rand::rand_bytes(&mut security_cookie)?;
+        let request_id = u32::from_le_bytes(request_id_bytes);
         let pdu = MultitransportRequestPdu {
-            security_header: BasicSecurityHeader {
-                flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
-            },
+            security_header: BasicSecurityHeader { flags: BasicSecurityHeaderFlags::TRANSPORT_REQ },
             request_id,
             requested_protocol: RequestedProtocol::UdpFecR,
             security_cookie,
         };
-        let encoded = match ironrdp_core::encode_vec(&pdu) {
-            Ok(data) => data,
-            Err(e) => {
-                warn!(error = %e, "failed to encode Multitransport Request");
-                return;
-            }
-        };
-        // MCS SendData on the message channel (TPKT-wrapped) — the spec-mandated
-        // carrier for multitransport PDUs ([MS-RDPBCGR] 5.4.1). A bare write or an
-        // I/O-channel delivery would break framing/protocol for mstsc.
-        let mcs_pdu = SendDataIndication {
+        let message = encode_vec(&X224(SendDataIndication {
             initiator_id: user_channel_id,
             channel_id: message_channel_id,
-            user_data: encoded.into(),
-        };
-        let msg = match ironrdp_core::encode_vec(&X224(mcs_pdu)) {
-            Ok(data) => data,
-            Err(e) => {
-                warn!(error = %e, "failed to encode Multitransport Request MCS frame");
-                return;
-            }
-        };
-        if let Err(e) = writer.write_all(&msg).await {
-            warn!(error = %e, "failed to write Multitransport Request");
-        } else {
-            info!(request_id, "Multitransport Request sent (UDP reliable/RDPEUDP2)");
+            user_data: encode_vec(&pdu)?.into(),
+        }))?;
+        let tunnel = crate::udp_transport::expect_tunnel(request_id, security_cookie);
+        self.udp_graphics = Some(GraphicsTransport::new(request_id, tunnel));
+        writer.write_all(&message).await?;
+        info!(request_id, "Multitransport Request sent (reliable UDP; EGFX remains on TCP pending Soft-Sync)");
+        Ok(())
+    }
+
+    #[cfg(feature = "egfx")]
+    async fn udp_graphics_tick(&mut self, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
+        let Some(udp) = self.udp_graphics.as_ref() else { return Ok(()) };
+        let now = std::time::Instant::now();
+        if udp.failed(now) {
+            return self.reopen_graphics_on_tcp(writer, user_channel_id).await;
         }
+        if udp.can_request() && let Some(channel) = self.egfx_channel() {
+            let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC channel not found")?;
+            let request = SvcMessage::from(soft_sync::request(channel).to_vec()).with_flags(ChannelFlags::SHOW_PROTOCOL);
+            let message = server_encode_svc_messages(vec![request], static_id, user_channel_id)?;
+            writer.write_all(&message).await?;
+            if let Some(udp) = self.udp_graphics.as_mut() {
+                udp.requested(channel, now);
+                info!(request_id = udp.request_id, channel, "EGFX Soft-Sync Request sent on TCP");
+            }
+        }
+
+        let Some(udp) = self.udp_graphics.as_ref() else { return Ok(()) };
+        let Some(channel) = udp.incoming_udp() else { return Ok(()) };
+        let inbound = udp.tunnel.take_inbound();
+        for packet in inbound {
+            let Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) = decode(&packet) else {
+                warn!(channel, "Unexpected DVC PDU on graphics UDP tunnel");
+                self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                break;
+            };
+            if data.channel_id() != channel {
+                warn!(channel, "Received UDP data for an unmigrated DVC");
+                self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                break;
+            }
+            if let Some(udp) = self.udp_graphics.as_mut() {
+                udp.record_inbound();
+            }
+            let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+            let response = match drdynvc.process(&packet) {
+                Ok(response) => response,
+                Err(error) => {
+                    warn!(%error, "Invalid EGFX UDP data");
+                    self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                    break;
+                }
+            };
+            if !response.is_empty() {
+                let packets = response.iter().map(SvcMessage::encode_unframed_pdu)
+                    .collect::<core::result::Result<Vec<_>, _>>()?;
+                if self.udp_graphics.as_ref().is_some_and(|udp| !udp.tunnel.send(packets)) {
+                    self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "egfx")]
+    async fn reopen_graphics_on_tcp(&mut self, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
+        let Some(retired) = self.udp_graphics.as_mut().and_then(GraphicsTransport::fallback) else { return Ok(()) };
+        let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+        // Soft-Sync migrates TCP to UDP. Recover with a new DVC on TCP instead of
+        // replaying fragments or switching the old channel back across transports.
+        if let Some(handle) = self.gfx_handle.take() {
+            dvc::DvcProcessor::close(&mut GfxDvcBridge::new(handle), retired);
+        }
+        let (bridge, handle) = self.gfx_factory.as_ref().and_then(|factory| factory.build_server_with_handle())
+            .context("cannot recreate EGFX bridge on TCP")?;
+        let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+        let mut messages: Vec<_> = drdynvc.close_channel(retired).into_iter().collect();
+        messages.push(drdynvc.create_channel(bridge)?);
+        self.gfx_handle = Some(handle);
+        writer.write_all(&server_encode_svc_messages(messages, static_id, user_channel_id)?).await?;
+        info!(retired, "EGFX UDP ended; reopening a fresh graphics channel over TCP");
+        Ok(())
     }
 
     async fn client_loop<R, W>(
@@ -1470,64 +1611,18 @@ impl RdpServer {
     {
         debug!("Starting client loop");
 
-        // Bootstrap the UDP tunnel ([MS-RDPBCGR] 5.4.1): the GCC block advertised
-        // SOFTSYNC_TCP_TO_UDP, so the client processes this request, dials DTLS on
-        // our UDP port and runs RDPUDP2 (reliable) there. Input moves off TCP → no
-        // TCP head-of-line blocking on the input path. Graphics stay on TCP until
-        // the lossy/FEC channel lands (P4).
-        //
-        // OPT-IN ONLY (CLAWRDP_RDP_UDP=1). Real-mstsc incident 2026-12-27: with the
-        // request active, a client whose path can't carry UDP back (SNAT/NAS relay)
-        // hung at a white frozen screen dialing the tunnel. Default OFF until the
-        // interop is proven end-to-end on the user's actual network path.
-        if std::env::var("CLAWRDP_RDP_UDP").as_deref() == Ok("1") {
-            Self::send_multitransport_request(writer, message_channel_id, user_channel_id).await;
-        }
-
         let mut display_updates = self.display.lock().await.updates().await?;
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
+        #[cfg(feature = "egfx")]
+        let mut udp_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let s = Rc::new(Mutex::new(self));
 
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
             loop {
-                // P4: tunnel-received client→server DVC payloads (EGFX acks etc.)
-                // are injected into the DRDYNVC processor exactly like TCP-arrived
-                // MCS data on the drdynvc channel. Drained each loop iteration.
-                {
-                    let mut this = this.lock().await;
-                    let payloads = crate::udp_transport::take_inbound_dvc();
-                    if !payloads.is_empty() {
-                        let Some(drdynvc_id) =
-                            this.get_channel_id_by_type::<dvc::DrdynvcServer>()
-                        else {
-                            continue;
-                        };
-                        for payload in payloads {
-                            let Some(svc) =
-                                this.static_channels.get_by_channel_id_mut(drdynvc_id)
-                            else {
-                                continue;
-                            };
-                            match svc.process(&payload) {
-                                Ok(response_pdus) => {
-                                    let response = server_encode_svc_messages(
-                                        response_pdus,
-                                        drdynvc_id,
-                                        user_channel_id,
-                                    )?;
-                                    writer.write_all(&response).await?;
-                                }
-                                Err(e) => {
-                                    debug!(error = %e, "tunnel DVC injection failed")
-                                }
-                            }
-                        }
-                    }
-                }
                 let (action, bytes) = reader.read_pdu().await?;
                 let mut this = this.lock().await;
                 match this
@@ -1606,10 +1701,26 @@ impl RdpServer {
             }
         };
 
+        #[cfg(feature = "egfx")]
+        let dispatch_udp = async {
+            if s.lock().await.udp_graphics.is_none() {
+                core::future::pending::<()>().await;
+            }
+            let mut timer = tokio::time::interval(Duration::from_millis(20));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                s.lock().await.udp_graphics_tick(&mut udp_writer, user_channel_id).await?;
+            }
+        };
+        #[cfg(not(feature = "egfx"))]
+        let dispatch_udp = core::future::pending::<Result<RunState>>();
+
         let state = tokio::select!(
             state = dispatch_pdu => state,
             state = dispatch_display => state,
             state = dispatch_events => state,
+            state = dispatch_udp => state,
         );
 
         debug!("End of client loop: {state:?}");
@@ -1774,6 +1885,13 @@ impl RdpServer {
             handler();
         }
 
+        #[cfg(feature = "egfx")]
+        if !result.reactivation && result.reliable_udp && self.gfx_handle.is_some()
+            && let Some(message_channel) = result.message_channel_id
+        {
+            self.start_udp_graphics(writer, message_channel, result.user_channel_id).await?;
+        }
+
         let state = self
             .client_loop(
                 reader,
@@ -1921,8 +2039,10 @@ impl RdpServer {
                 hr_response = resp.hr_response,
                 "Multitransport Response received (UDP tunnel bootstrap result)"
             );
-            // The tunnel lifecycle is driven by the UDP socket itself; the TCP-side
-            // response is informational (hr != 0 just means the client gave up).
+            #[cfg(feature = "egfx")]
+            if let Some(udp) = self.udp_graphics.as_mut() {
+                udp.confirm_tunnel(resp.request_id, resp.hr_response);
+            }
             return;
         }
         match decode::<rdp::autodetect::AutoDetectRspPdu>(data.user_data.as_ref()) {
@@ -1940,6 +2060,31 @@ impl RdpServer {
                 warn!(error = format!("{error:#}"), "Unhandled MCS message channel PDU");
             }
         }
+    }
+
+    #[cfg(feature = "egfx")]
+    fn handle_graphics_transport_pdu(&mut self, payload: &[u8]) -> bool {
+        use ironrdp_pdu::rdp::vc::{ChannelControlFlags as Flags, ChannelPduHeader};
+        let Some(body) = payload.get(8..) else { return false };
+        let Ok(header) = decode::<ChannelPduHeader>(&payload[..8]) else { return false };
+        if !header.flags.contains(Flags::FLAG_FIRST | Flags::FLAG_LAST)
+            || header.flags.contains(Flags::PACKET_COMPRESSED)
+            || usize::try_from(header.length).ok() != Some(body.len())
+        {
+            return false;
+        }
+        let Some(udp) = self.udp_graphics.as_mut() else { return false };
+        if body.first() == Some(&soft_sync::RESPONSE) {
+            if let Some(receive_on_udp) = soft_sync::response_uses_udp(body)
+                && let Some(channel) = udp.confirm_soft_sync(receive_on_udp)
+            {
+                info!(request_id = udp.request_id, channel, receive_on_udp, "EGFX Soft-Sync confirmed; graphics route UDP");
+            }
+            return true;
+        }
+        udp.retired_channel().is_some_and(|retired| {
+            matches!(decode::<dvc::pdu::DrdynvcClientPdu>(body), Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) if data.channel_id() == retired)
+        })
     }
 
     async fn handle_x224(
@@ -1965,6 +2110,14 @@ impl RdpServer {
 
                 if message_channel_id == Some(data.channel_id) {
                     self.handle_message_channel_data(data);
+                    return Ok(false);
+                }
+
+                #[cfg(feature = "egfx")]
+                if self.udp_graphics.is_some()
+                    && self.get_channel_id_by_type::<dvc::DrdynvcServer>() == Some(data.channel_id)
+                    && self.handle_graphics_transport_pdu(&data.user_data)
+                {
                     return Ok(false);
                 }
 

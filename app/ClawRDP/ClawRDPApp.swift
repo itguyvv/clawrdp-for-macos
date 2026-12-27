@@ -21,7 +21,10 @@ final class AppModel: ObservableObject {
 
     init() {
         settings = AppSettings()
-        server = ServerController(settings: settings)
+        let audit = ProcessInfo.processInfo.environment["CLAWRDP_UDP_TEST_AUDIT_LOG"].map {
+            AuditLog(url: URL(fileURLWithPath: $0))
+        } ?? AuditLog()
+        server = ServerController(settings: settings, audit: audit)
         agents = AgentService(settings: settings, audit: server.audit, human: server.humanActivity)
         windows = WindowManager(server: server, agents: agents)
         // When the app is only hosting unit tests, don't touch secrets or bind the port.

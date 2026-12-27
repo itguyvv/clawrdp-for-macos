@@ -8,6 +8,8 @@ mod macros;
 pub mod rdpei;
 pub mod rdpudp2;
 pub mod udp_transport;
+#[cfg(feature = "egfx")]
+mod soft_sync;
 
 pub mod autodetect;
 mod builder;
