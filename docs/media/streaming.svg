@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="416" viewBox="0 0 1200 416" role="img" aria-labelledby="title desc">
+  <title id="title">Two ways to stream the Mac desktop</title>
+  <desc id="desc">AVC420 clients can use hardware H.264. The hybrid path sends flat tiles through ClearCodec and complex tiles through RemoteFX Progressive.</desc>
+  <defs>
+    <linearGradient id="base" x2="1" y2=".6">
+      <stop stop-color="#112b59"/><stop offset="1" stop-color="#050f25"/>
+    </linearGradient>
+    <linearGradient id="ocean" x2="0" y2="1">
+      <stop stop-color="#9ee3ff"/><stop offset=".4" stop-color="#3487ed"/><stop offset="1" stop-color="#163eae"/>
+    </linearGradient>
+    <linearGradient id="lava" x2=".2" y2="1">
+      <stop stop-color="#ffca75"/><stop offset=".55" stop-color="#ff6c24"/><stop offset="1" stop-color="#ad2219"/>
+    </linearGradient>
+    <clipPath id="screen"><rect x="63" y="94" width="331" height="214" rx="10"/></clipPath>
+  </defs>
+  <rect width="1200" height="416" rx="24" fill="url(#base)"/>
+  <rect x="53" y="84" width="351" height="234" rx="18" fill="#051024" stroke="#869ec5" stroke-width="2"/>
+  <g clip-path="url(#screen)">
+    <rect x="63" y="94" width="331" height="214" fill="#0931a3"/>
+    <path d="M60 113Q136 64 224 184T407 117V318H60Z" fill="url(#ocean)"/>
+    <path d="M45 163C209 118 222 368 416 131V327H45Z" fill="url(#lava)"/>
+    <path d="M45 227C196 129 236 367 421 177V330H45Z" fill="url(#ocean)"/>
+    <path d="M45 274C123 177 218 330 415 251V340H45Z" fill="#082774"/>
+    <rect x="92" y="123" width="176" height="141" rx="10" fill="#f2f6ff"/>
+    <circle cx="107" cy="137" r="4" fill="#ff635d"/><circle cx="120" cy="137" r="4" fill="#ffbd42"/>
+    <circle cx="133" cy="137" r="4" fill="#39c784"/>
+    <path d="M92 150H268" stroke="#c5d5ee"/>
+    <text x="112" y="207" font-family="Georgia, serif" font-size="52" fill="#142543">Aa</text>
+    <path d="M113 224H242 M113 240H206" stroke="#a9bfdc" stroke-width="6" stroke-linecap="round"/>
+    <path d="M203 240L207 279 216 269 226 286 233 282 223 265 237 264Z" fill="#15253a" stroke="#fff" stroke-width="2"/>
+  </g>
+  <path d="M39 326H418Q409 341 386 341H71Q48 341 39 326" fill="#a7bad6"/>
+  <path d="M404 201H486Q506 201 506 181V118Q506 98 526 98H595" stroke="#65b8ff" stroke-width="3" fill="none"/>
+  <path d="M486 201Q506 201 506 221V294Q506 314 526 314H595" stroke="#ff9455" stroke-width="3" fill="none"/>
+  <circle cx="486" cy="201" r="7" fill="#fff"/><circle cx="595" cy="98" r="6" fill="#65b8ff"/><circle cx="595" cy="314" r="6" fill="#ff9455"/>
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+    <g font-size="20" font-weight="600" letter-spacing="2">
+      <text x="630" y="66" fill="#86caff">AVC420</text>
+      <text x="630" y="245" fill="#ffab71">HYBRID · 64 × 64</text>
+    </g>
+    <g font-size="34" font-weight="600" fill="#fff">
+      <text x="630" y="115">Hardware H.264</text>
+      <text x="630" y="294">ClearCodec + Progressive</text>
+    </g>
+    <path d="M630 193H1140" stroke="#354a6b"/>
+    <g font-size="24" fill="#c6d7ee">
+      <text x="630" y="155">Adaptive bitrate and frame rate</text>
+      <text x="630" y="334">Lossless text and UI tiles</text>
+      <text x="630" y="367">Adaptive quality for complex tiles</text>
+    </g>
+  </g>
+</svg>

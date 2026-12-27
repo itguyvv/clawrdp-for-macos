@@ -17,11 +17,11 @@ ClawRDP can let AI agents running **on the same Mac** see the screen and use the
 
    Any MCP client works the same way: run that binary over stdio with `CLAWRDP_AGENT_TOKEN` set. If you changed the port, also set `CLAWRDP_AGENT_URL=http://127.0.0.1:<port>`.
 
-   **Claude Desktop.** Download `clawrdp-mcp-<version>-arm64.mcpb` from [Releases](https://github.com/HMAKT99/ClawRDP/releases) and double-click it. Claude Desktop asks for the token. The bundle contains the same `clawrdp-mcp` as the app, so ClawRDP itself must still be installed and running.
+   **Claude Desktop.** Configure the MCP client to run the bundled binary above with its own token. The v1.0.0 ZIP includes the executable. A separate MCPB download is not required.
 
    **OpenClaw.** Install the skill from ClawHub with `clawhub install clawrdp-mac` and give OpenClaw the token as `CLAWRDP_AGENT_TOKEN` (see the skill's setup). The skill's source is [`packaging/openclaw/clawrdp-mac/SKILL.md`](../packaging/openclaw/clawrdp-mac/SKILL.md).
 
-   The server is also listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.HMAKT99/clawrdp`.
+   The upstream server is also listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.HMAKT99/clawrdp`.
 
 ClawRDP needs Screen Recording (for screenshots) and Accessibility (for input). It already asks for both during setup.
 
