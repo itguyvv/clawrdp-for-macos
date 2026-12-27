@@ -7,11 +7,18 @@
 
 use std::sync::Mutex;
 
+use ironrdp_pdu::pointer::PointerPositionAttribute;
 use ironrdp_server::{DisplayUpdate, RGBAPointer};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Largest shape every client accepts without the Large Pointer capability.
 pub const MAX_POINTER_SIDE: u16 = 96;
+
+#[derive(Clone, Copy)]
+enum PointerSlot {
+    Shape,
+    Position,
+}
 
 #[derive(Default)]
 pub struct PointerHub {
@@ -22,7 +29,10 @@ pub struct PointerHub {
 struct Inner {
     /// Connection id and display stream of the active session.
     session: Option<(u64, UnboundedSender<DisplayUpdate>)>,
-    current: Option<DisplayUpdate>,
+    /// Latest cursor shape (RGBAPointer / HidePointer / CachedPointer).
+    shape: Option<DisplayUpdate>,
+    /// Latest cursor position in session coordinates.
+    position: Option<DisplayUpdate>,
 }
 
 impl PointerHub {
@@ -30,11 +40,15 @@ impl PointerHub {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A session's display stream started; it receives the current shape right away.
+    /// A session's display stream started; it receives the current shape and position
+    /// right away so the client's local cursor is correct from the first frame.
     pub fn attach(&self, connection: u64, session: UnboundedSender<DisplayUpdate>) {
         let mut inner = self.lock();
-        if let Some(current) = inner.current.clone() {
-            let _ = session.send(current);
+        if let Some(shape) = inner.shape.clone() {
+            let _ = session.send(shape);
+        }
+        if let Some(position) = inner.position.clone() {
+            let _ = session.send(position);
         }
         inner.session = Some((connection, session));
     }
@@ -47,14 +61,21 @@ impl PointerHub {
         }
     }
 
-    fn publish(&self, update: DisplayUpdate) {
+    fn publish_to_slot(&self, update: DisplayUpdate, slot: PointerSlot) {
         let mut inner = self.lock();
         if let Some((_, session)) = &inner.session
             && session.send(update.clone()).is_err()
         {
             inner.session = None;
         }
-        inner.current = Some(update);
+        match slot {
+            PointerSlot::Shape => inner.shape = Some(update),
+            PointerSlot::Position => inner.position = Some(update),
+        }
+    }
+
+    fn publish(&self, update: DisplayUpdate) {
+        self.publish_to_slot(update, PointerSlot::Shape);
     }
 
     /// Sets the shape. `bgra` is 32 bpp BGRA with straight alpha, rows bottom-up (Windows DIB
@@ -84,6 +105,16 @@ impl PointerHub {
     /// Hides the pointer (e.g. the app hid it while typing).
     pub fn hide(&self) {
         self.publish(DisplayUpdate::HidePointer);
+    }
+
+    /// Publishes the pointer position in session coordinates. This is what makes the
+    /// client's local cursor follow the hand instantly (a ~10-byte PDU) instead of
+    /// waiting for a full video frame of the screen around the cursor.
+    pub fn set_position(&self, x: u16, y: u16) {
+        self.publish_to_slot(
+            DisplayUpdate::PointerPosition(PointerPositionAttribute { x, y }),
+            PointerSlot::Position,
+        );
     }
 }
 

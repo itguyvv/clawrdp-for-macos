@@ -281,6 +281,12 @@ impl ServerHandle {
     }
 
     /// Where the host publishes cursor shapes.
+    /// Publishes the pointer position (session coordinates) to the active client.
+    /// See `PointerHub::set_position` — this is the low-latency cursor echo path.
+    pub fn pointer_position(&self, x: u16, y: u16) {
+        self.shared.pointer.set_position(x, y);
+    }
+
     pub fn pointer(&self) -> &Arc<PointerHub> {
         &self.shared.pointer
     }

@@ -698,6 +698,26 @@ pub unsafe extern "C" fn ct_server_set_pointer(
         .set(data, width, height, hot_x, hot_y)
 }
 
+/// Publishes the cursor position for the active session (`x`, `y` in session pixels).
+/// The client moves its local pointer immediately instead of waiting for a video frame.
+///
+/// # Safety
+/// `server` must be a live pointer from `ct_server_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ct_server_set_pointer_position(
+    server: *const CtServer,
+    x: u16,
+    y: u16,
+) -> bool {
+    match unsafe { server.as_ref() } {
+        Some(server) => {
+            server.handle.pointer_position(x, y);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Ends the current client session (the server keeps listening). Returns false if no client
 /// was in session.
 ///

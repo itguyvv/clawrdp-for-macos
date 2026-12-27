@@ -10,6 +10,14 @@ final class InputPipeline: @unchecked Sendable {
     private var trusted = false
     private var lastTrustCheck = 0.0
 
+    /// Called after each mouse-position-affecting input with the cursor position in
+    /// session pixels. The server turns this into a ~10-byte RDP pointer-position PDU
+    /// so the client's local cursor follows the hand instantly instead of waiting for
+    /// a video frame — this is what makes remote control feel 1:1.
+    var cursorPositionEcho: ((Int, Int) -> Void)?
+
+    private var lastPublishedPosition: (x: Int, y: Int)?
+
     init(swapControlCommand: Bool, poster: EventPoster = SystemEventPoster()) {
         let bounds = CGDisplayBounds(CGMainDisplayID())
         injector = InputInjector(
@@ -28,6 +36,7 @@ final class InputPipeline: @unchecked Sendable {
             }
             if trusted {
                 injector.handle(input)
+                publishPosition(while: input)
                 if case .touch(_, let flags, _, _) = input, flags & 0x0001 != 0 {
                     // Press-and-hold fires only if the finger stays still; tick checks that.
                     self.queue.asyncAfter(deadline: .now() + InputInjector.longPressDelay + 0.05) { [self] in
@@ -35,6 +44,25 @@ final class InputPipeline: @unchecked Sendable {
                     }
                 }
             }
+        }
+    }
+
+    /// Echoes the cursor position (session pixels) after position-affecting inputs.
+    private func publishPosition(while input: ClientInput) {
+        guard let cursorPositionEcho else { return }
+        let point: CGPoint
+        switch input {
+        case let .move(x, y), let .touch(_, _, x, y):
+            point = CGPoint(x: x, y: y) // exact session pixels from the client
+        case .relativeMove, .button:
+            point = mapper.sessionPoint(display: injector.cursorDisplayPoint)
+        case .key, .unicode, .sync, .wheel:
+            return // cursor didn't move
+        }
+        let px = Int(point.x.rounded()), py = Int(point.y.rounded())
+        if lastPublishedPosition?.x != px || lastPublishedPosition?.y != py {
+            lastPublishedPosition = (x: px, y: py)
+            cursorPositionEcho(px, py)
         }
     }
 
@@ -56,6 +84,10 @@ final class InputPipeline: @unchecked Sendable {
     }
 
     /// Session pixels per display point, for cursor scaling.
+    var mapper: CoordinateMapper {
+        queue.sync { injector.mapper }
+    }
+
     func currentScale() -> Double {
         queue.sync { injector.mapper.scale }
     }

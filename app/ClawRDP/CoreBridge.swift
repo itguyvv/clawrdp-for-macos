@@ -271,6 +271,11 @@ final class RdpServer: @unchecked Sendable {
                                   UInt16(shape.width), UInt16(shape.height), UInt16(shape.hotX), UInt16(shape.hotY))
         }
     }
+    func setPointerPosition(x: Int, y: Int) -> Bool {
+        guard let handle else { return false }
+        return ct_server_set_pointer_position(handle, UInt16(clamping: x), UInt16(clamping: y))
+    }
+
 
     /// False while there's no graphics session or the client is behind (skip encoding).
     var canAcceptVideo: Bool {

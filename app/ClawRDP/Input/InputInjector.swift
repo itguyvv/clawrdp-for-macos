@@ -67,6 +67,9 @@ final class InputInjector {
     }
 
     private var lastClick: Click?
+
+    /// The cursor position in display points (after the latest injected event).
+    var cursorDisplayPoint: CGPoint { position }
     private var scrollRemainder = (vertical: 0.0, horizontal: 0.0)
 
     // Touch (MS-RDPEI) state. Contacts are tracked in display points; one finger taps,
