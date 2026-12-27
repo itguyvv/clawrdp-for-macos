@@ -178,7 +178,11 @@ final class VideoSession: @unchecked Sendable {
         guard !isRaw else { return }
         let boost = lock.withLock { () -> Bool in
             inputActiveUntil = now.addingTimeInterval(1.5)
-            guard adaptiveFrameRate, currentFrameRate < maxFrameRate else { return false }
+            // Never re-boost while the link is congested: boost→congestion-drop→boost
+            // flip-flops the capture rate every few hundred ms, and each switch
+            // reconfigures the ScreenCaptureKit stream (which then drops frames).
+            guard adaptiveFrameRate, currentFrameRate < maxFrameRate,
+                  !(adaptive?.congested ?? false) else { return false }
             currentFrameRate = maxFrameRate
             quietSeconds = 0
             return true

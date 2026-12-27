@@ -63,10 +63,35 @@ impl TestPatternDisplay {
     }
 }
 
+/// Video-decoder-safe session ceiling. RDP AVC420 decoders in mstsc top out around
+/// 1080p: at Retina sizes (2560x1600) H.264 renders NOTHING (black / frozen test
+/// pattern), and the raw tile path is ~500 KB per frame that the client's software
+/// decoder only manages at 2-14 fps with the cursor stuttering (measured 2026-12-27).
+/// Requests above the ceiling are scaled down proportionally (2560x1600 -> 1728x1080).
+/// Override with `CLAWRDP_MAX_SESSION_WIDTH` / `CLAWRDP_MAX_SESSION_HEIGHT`.
+fn codec_ceiling() -> (u32, u32) {
+    fn env_u32(key: &str, default: u32) -> u32 {
+        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+    let w = env_u32("CLAWRDP_MAX_SESSION_WIDTH", 1920).clamp(640, u32::from(MAX_WIDTH));
+    let h = env_u32("CLAWRDP_MAX_SESSION_HEIGHT", 1080).clamp(480, u32::from(MAX_HEIGHT));
+    (w, h)
+}
+
 fn clamp_size(size: DesktopSize) -> DesktopSize {
+    let width = size.width.clamp(MIN_SIDE, MAX_WIDTH);
+    let height = size.height.clamp(MIN_SIDE, MAX_HEIGHT);
+    let (max_w, max_h) = codec_ceiling();
+    let (w, h) = (u32::from(width), u32::from(height));
+    if w <= max_w && h <= max_h {
+        return DesktopSize { width, height };
+    }
+    let scale = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
+    let nw = ((f64::from(w) * scale).floor() as u32).clamp(u32::from(MIN_SIDE), max_w) & !1;
+    let nh = ((f64::from(h) * scale).floor() as u32).clamp(u32::from(MIN_SIDE), max_h) & !1;
     DesktopSize {
-        width: size.width.clamp(MIN_SIDE, MAX_WIDTH),
-        height: size.height.clamp(MIN_SIDE, MAX_HEIGHT),
+        width: u16::try_from(nw).unwrap_or(width),
+        height: u16::try_from(nh).unwrap_or(height),
     }
 }
 
