@@ -48,10 +48,15 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         config.excludesCurrentProcessAudio = true
         config.sampleRate = sampleRate
         config.channelCount = channels
-        // Audio-only: keep the (unused) video side as cheap as possible.
-        config.width = 2
-        config.height = 2
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        // TRULY audio-only: a 0x0 output means ScreenCaptureKit produces no video
+        // frames at all (there is no public capturesVideo switch). The previous
+        // 2x2 @ 1 fps setting still ran a second display capture in replayd — one
+        // frame per second with no screen output registered, hence "stream output
+        // NOT found. Dropping frame" once per second — which competed with the
+        // video stream and starved it to 0 fps. Every mstsc session (audio
+        // negotiated) froze after a few seconds while audio-less probes never did.
+        config.width = 0
+        config.height = 0
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
                               configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
