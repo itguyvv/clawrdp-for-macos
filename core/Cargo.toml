@@ -1,20 +1,24 @@
 [workspace]
 resolver = "3"
-members = ["clawtank-core", "clawtank-mcp"]
+members = ["clawrdp-core", "clawrdp-mcp", "vendor/ironrdp-server"]
 # Vendored upstream code is built but not linted or formatted as ours.
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.9.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/clawtank/clawtank"
+repository = "https://github.com/clawrdp/clawrdp"
 rust-version = "1.88"
 
 # Temporary: ironrdp-server 0.13.0 + mouse-mapping fix from IronRDP master (ADR-017).
 # Remove when IronRDP publishes a release containing the fix.
 [patch.crates-io]
 ironrdp-server = { path = "vendor/ironrdp-server" }
+# Advertise SOFTSYNC_TCP_TO_UDP (UDP multitransport) — see vendor/README.md.
+ironrdp-acceptor = { path = "vendor/ironrdp-acceptor" }
+# Tolerate multitransport PDUs on the message channel (client side).
+ironrdp-session = { path = "vendor/ironrdp-session" }
 
 [profile.release]
 lto = "thin"

@@ -1,4 +1,4 @@
-// ClawTank patch: copied from IronRDP master (Apache-2.0 OR MIT); see core/vendor/README.md.
+// ClawRDP patch: copied from IronRDP master (Apache-2.0 OR MIT); see core/vendor/README.md.
 /// Builds the 1 bpp AND mask for a 32 bpp pointer from the XOR data's alpha channel.
 ///
 /// MS-RDPBCGR 2.2.9.1.1.4.4 makes the AND mask part of every color pointer. For a

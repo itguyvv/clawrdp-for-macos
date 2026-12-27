@@ -22,7 +22,7 @@ use crate::{ColorPointer, DisplayUpdate, Framebuffer, RGBAPointer};
 
 mod bitmap;
 mod fast_path;
-// ClawTank patch: AND mask for 32 bpp pointers (IronRDP master).
+// ClawRDP patch: AND mask for 32 bpp pointers (IronRDP master).
 mod pointer_mask;
 pub(crate) mod rfx;
 
@@ -186,7 +186,7 @@ impl UpdateEncoder {
 
     fn rgba_pointer(ptr: RGBAPointer) -> Result<UpdateFragmenter> {
         let xor_mask = ptr.data;
-        // ClawTank patch (from IronRDP master): Windows App for macOS drops 32 bpp pointers
+        // ClawRDP patch (from IronRDP master): Windows App for macOS drops 32 bpp pointers
         // with an empty AND mask, so derive it from the alpha channel.
         let and_mask = pointer_mask::and_mask_from_alpha(&xor_mask, ptr.width, ptr.height);
 

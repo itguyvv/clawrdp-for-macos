@@ -14,7 +14,7 @@ Stream the Mac's main display to the client as H.264 over the Graphics Pipeline 
 
 The only copy is the compressed bitstream crossing into Rust, a few KB to tens of KB per frame. Pixels never touch the CPU.
 
-### Rust (`core/clawtank-core`)
+### Rust (`core/clawrdp-core`)
 - `gfx.rs`:
   - A `GfxServerFactory` plus `GraphicsPipelineHandler`.
   - `on_ready` creates a surface of the session size, maps it to the output, and emits `CoreEvent::VideoStart { width, height }`.
@@ -45,7 +45,7 @@ The only copy is the compressed bitstream crossing into Rust, a few KB to tens o
 - `StatsOverlay` (toggle in the menu): Core Image text composited into a pooled pixel buffer, only when enabled. The menu also shows live fps, bitrate and encode ms.
 
 ### Dev signing (user decision)
-`scripts/dev-signing.sh` creates `~/Library/Keychains/clawtank-dev.keychain-db` with a random password, which is kept in git-ignored `build/dev-signing/`. It holds a self-signed "ClawTank Dev" code-signing identity, and `make app` signs with it. Rebuilds keep the same identity, so Screen Recording is granted once. The login keychain isn't touched (ADR-015).
+`scripts/dev-signing.sh` creates `~/Library/Keychains/clawrdp-dev.keychain-db` with a random password, which is kept in git-ignored `build/dev-signing/`. It holds a self-signed "ClawRDP Dev" code-signing identity, and `make app` signs with it. Rebuilds keep the same identity, so Screen Recording is granted once. The login keychain isn't touched (ADR-015).
 
 ### Tests and benchmarks
 - **Rust unit tests:** handle capability negotiation through `GraphicsPipelineServer`; feed fake H.264 and assert `WireToSurface1` with AVC420; backpressure forces an IDR.
@@ -55,7 +55,7 @@ The only copy is the compressed bitstream crossing into Rust, a few KB to tens o
 - **Probe in EGFX mode against the running app:** counts H.264 frames and bytes while the screen moves versus idle. That gives measured fps and idle bandwidth through the real ScreenCaptureKit → VideoToolbox pipeline.
 
 ## Risks
-- **Screen Recording grant:** a human checkpoint. ClawTank.app is the app to enable.
+- **Screen Recording grant:** a human checkpoint. ClawRDP.app is the app to enable.
 - **Annex-B / level constraints:** some decoders reject streams. Mitigation: Main profile, standard parameter sets, and FreeRDP plus Windows App manual checks.
 - **IronRDP 0.13 EGFX maturity** (#2121 cache bug: we don't use CacheToSurface).
 - **Disk space** (about 2 GB free): keep builds lean.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Packages a built ClawTank.app into a compressed DMG with an /Applications shortcut.
-# Usage: scripts/package-dmg.sh <path/to/ClawTank.app> <output.dmg>
+# Packages a built ClawRDP.app into a compressed DMG with an /Applications shortcut.
+# Usage: scripts/package-dmg.sh <path/to/ClawRDP.app> <output.dmg>
 set -euo pipefail
 
 app="$1"
@@ -14,5 +14,5 @@ ln -s /Applications "$staging/Applications"
 
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
-hdiutil create -quiet -volname "ClawTank" -srcfolder "$staging" -fs HFS+ -format UDZO "$out"
+hdiutil create -quiet -volname "ClawRDP" -srcfolder "$staging" -fs HFS+ -format UDZO "$out"
 shasum -a 256 "$out" | tee "$out.sha256"

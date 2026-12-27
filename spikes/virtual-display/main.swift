@@ -21,8 +21,8 @@ guard NSClassFromString("CGVirtualDisplay") != nil else {
 
 let t0 = Date()
 let desc = CGVirtualDisplayDescriptor()
-desc.queue = DispatchQueue(label: "clawtank.spike.vd")
-desc.name = "ClawTank Spike"
+desc.queue = DispatchQueue(label: "clawrdp.spike.vd")
+desc.name = "ClawRDP Spike"
 desc.maxPixelsWide = 2560
 desc.maxPixelsHigh = 1600
 desc.sizeInMillimeters = CGSize(width: 302, height: 189) // ~215 ppi, similar to a 14" MacBook

@@ -10,6 +10,7 @@ use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_cliprdr::backend::ClipboardMessage;
+use ironrdp_connector::ConnectorErrorKind;
 use ironrdp_core::{decode, encode_vec, impl_as_any};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
@@ -19,6 +20,7 @@ use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, CapabilitySet, CmdFlags, CodecProperty, GeneralExtraFlags};
 pub use ironrdp_pdu::rdp::client_info::Credentials;
+use tracing::info;
 use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::x224::X224;
@@ -42,7 +44,70 @@ use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 #[cfg(feature = "egfx")]
 use crate::gfx::{EgfxServerMessage, GfxServerFactory};
 use crate::handler::RdpServerInputHandler;
+use crate::rdpei::RdpeiServer;
 use crate::{SoundServerFactory, builder, capabilities};
+
+/// Marker placed in the error chain when the client's credentials were rejected
+/// (wrong username/password). Distinguishes real authentication failures from transport,
+/// TLS, protocol-negotiation and handshake-abort errors, which must not count toward
+/// the login-failure lockout.
+#[derive(Debug)]
+pub struct CredentialsRejected;
+
+impl fmt::Display for CredentialsRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("credentials rejected")
+    }
+}
+
+impl core::error::Error for CredentialsRejected {}
+
+/// Whether `error` (or anything in its source chain) represents a rejected username/password.
+/// Only these failures should count toward the brute-force lockout.
+pub fn is_authentication_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<CredentialsRejected>()
+            || cause
+                .downcast_ref::<ironrdp_connector::sspi::Error>()
+                .is_some_and(is_auth_sspi_error)
+            // TLS-mode (non-CredSSP) credential mismatch is reported as a connector error
+            // with the reason/context "invalid credentials" (ironrdp-acceptor 0.10).
+            || cause
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("invalid credentials")
+    })
+}
+
+fn is_auth_sspi_error(error: &ironrdp_connector::sspi::Error) -> bool {
+    matches!(
+        error.error_type,
+        ironrdp_connector::sspi::ErrorKind::LogonDenied
+            | ironrdp_connector::sspi::ErrorKind::UnknownCredentials
+            | ironrdp_connector::sspi::ErrorKind::NoCredentials
+    )
+}
+
+/// Adds the [`CredentialsRejected`] marker to credential failures while leaving every other
+/// error untouched. `context` is added to all errors for diagnostics.
+fn is_auth_connector_error(error: &ironrdp_connector::ConnectorError) -> bool {
+    match error.kind() {
+        ConnectorErrorKind::Credssp(e) => is_auth_sspi_error(e),
+        ConnectorErrorKind::AccessDenied => true,
+        _ => error.to_string().to_ascii_lowercase().contains("invalid credentials"),
+    }
+}
+
+fn with_auth_context<T>(
+    result: ironrdp_connector::ConnectorResult<T>,
+    context: &'static str,
+) -> Result<T> {
+    result.map_err(|e| {
+        let rejected = is_auth_connector_error(&e);
+        let err = anyhow::Error::new(e).context(context);
+        if rejected { err.context(CredentialsRejected) } else { err }
+    })
+}
 
 /// TCP listen backlog size for the RDP server socket.
 const LISTENER_BACKLOG: u32 = 1024;
@@ -300,8 +365,10 @@ impl RdpServerSecurity {
     }
 }
 
+type SharedInputHandler = Arc<std::sync::Mutex<Box<dyn RdpServerInputHandler>>>;
+
 struct AInputHandler {
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    handler: SharedInputHandler,
 }
 
 impl_as_any!(AInputHandler);
@@ -326,10 +393,10 @@ impl dvc::DvcProcessor for AInputHandler {
 
         match decode(payload).map_err(|e| decode_err!(e))? {
             ClientPdu::Mouse(pdu) => {
-                let handler = Arc::clone(&self.handler);
-                task::spawn_blocking(move || {
-                    handler.blocking_lock().mouse(pdu.into());
-                });
+                self.handler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mouse(pdu.into());
             }
         }
 
@@ -434,7 +501,7 @@ pub enum TransportTls {
 pub struct RdpServer {
     opts: RdpServerOptions,
     // FIXME: replace with a channel and poll/process the handler?
-    handler: Arc<Mutex<Box<dyn RdpServerInputHandler>>>,
+    handler: SharedInputHandler,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     static_channels: StaticChannelSet,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
@@ -448,6 +515,9 @@ pub struct RdpServer {
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: Option<Credentials>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
+    /// Called once, after credentials and capabilities were accepted, just before the
+    /// interactive session loop starts (ClawRDP patch: promote a session / replace the old one).
+    authenticated_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     local_addr: Option<SocketAddr>,
     autodetect: Option<AutoDetectManager>,
     connection_handler: Option<Box<dyn ConnectionHandler>>,
@@ -484,7 +554,7 @@ pub enum ServerEvent {
     Egfx(EgfxServerMessage),
     /// Trigger an RTT measurement probe (requires auto-detect enabled).
     AutoDetectRttRequest,
-    /// ClawTank patch (IronRDP #2148, fixed on master with a timer): drive the clipboard
+    /// ClawRDP patch (IronRDP #2148, fixed on master with a timer): drive the clipboard
     /// channel's lock and file-transfer timeouts. The embedder sends this periodically.
     CliprdrDriveTimeouts,
 }
@@ -504,6 +574,17 @@ enum RunState {
     Continue,
     Disconnect,
     DeactivationReactivation { desktop_size: DesktopSize },
+}
+
+/// 16 cookie bytes derived from a time seed (binding tag, not a secret).
+fn security_chunk_iter(seed: u64) -> impl Iterator<Item = u8> {
+    let mut state = seed ^ 0xa5a5_5a5a_dead_beef;
+    std::iter::from_fn(move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        Some((state >> 33) as u8)
+    })
 }
 
 impl RdpServer {
@@ -535,7 +616,7 @@ impl RdpServer {
         }
         Self {
             opts,
-            handler: Arc::new(Mutex::new(handler)),
+            handler: Arc::new(std::sync::Mutex::new(handler)),
             display: Arc::new(Mutex::new(display)),
             static_channels: StaticChannelSet::new(),
             sound_factory,
@@ -549,6 +630,7 @@ impl RdpServer {
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             creds: None,
             credential_validator: None,
+            authenticated_handler: None,
             local_addr: None,
             autodetect: None,
             connection_handler,
@@ -583,6 +665,12 @@ impl RdpServer {
     /// Not used for CredSSP/Hybrid connections (those use pre-loaded credentials).
     pub fn set_credential_validator(&mut self, validator: Option<Arc<dyn CredentialValidator>>) {
         self.credential_validator = validator;
+    }
+
+    /// Set the callback invoked once the connection has authenticated and negotiated its
+    /// capabilities, right before the session loop begins.
+    pub fn set_authenticated_handler(&mut self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.authenticated_handler = handler;
     }
 
     pub fn event_sender(&self) -> &mpsc::UnboundedSender<ServerEvent> {
@@ -688,6 +776,7 @@ impl RdpServer {
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
             })
+            .with_dynamic_channel(RdpeiServer::new(Arc::clone(&self.handler)))
             .with_dynamic_channel(DisplayControlServer::new(Box::new(dcs_backend)));
 
         let dvc = {
@@ -834,13 +923,10 @@ impl RdpServer {
                         RdpServerSecurity::Hybrid((acceptor, _)) => acceptor,
                         RdpServerSecurity::None => unreachable!(),
                     };
-                    let accept = match tls_acceptor.accept(stream).await {
-                        Ok(accept) => accept,
-                        Err(e) => {
-                            warn!("Failed to TLS accept: {}", e);
-                            return Ok(());
-                        }
-                    };
+                    let accept = tls_acceptor
+                        .accept(stream)
+                        .await
+                        .context("failed to accept TLS connection")?;
                     self.finalize_after_upgrade(TokioFramed::new(accept), acceptor, "TLS connection")
                         .await?;
                 }
@@ -883,15 +969,18 @@ impl RdpServer {
             // uses this value in practice.
             let client_name = "rdp-client".to_owned();
 
-            ironrdp_acceptor::accept_credssp(
-                &mut framed,
-                &mut acceptor,
-                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
-                client_name.into(),
-                pub_key.clone(),
-                None,
-            )
-            .await?;
+            with_auth_context(
+                ironrdp_acceptor::accept_credssp(
+                    &mut framed,
+                    &mut acceptor,
+                    &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                    client_name.into(),
+                    pub_key.clone(),
+                    None,
+                )
+                .await,
+                "CredSSP authentication failed",
+            )?;
         }
 
         let framed = self.accept_finalize(framed, acceptor).await?;
@@ -1025,6 +1114,39 @@ impl RdpServer {
             }
 
             Action::X224 => {
+                // Slow-path PDUs on the I/O channel may carry a Basic Security Header for
+                // transports/features this server doesn't implement (multitransport
+                // request/response, heartbeat). Recognize them and skip gracefully:
+                // aborting here would kill sessions whenever the client decides the
+                // network is degraded and asks for a UDP tunnel.
+                // Multitransport request/response and heartbeat PDUs arrive as a Basic
+                // Security Header (flags u16 LE, flags_hi u16 = 0) + body on the I/O
+                // channel — not as MCS SendData. This server doesn't implement the UDP
+                // tunnel; recognize them by the header (flags_hi == 0 discriminates them
+                // from MCS SendData, whose channel id high byte is always nonzero) and
+                // skip gracefully instead of aborting the session.
+                if bytes.len() >= 4 {
+                    let flags = u16::from_le_bytes([bytes[0], bytes[1]]);
+                    let flags_hi = u16::from_le_bytes([bytes[2], bytes[3]]);
+                    // BasicSecurityHeaderFlags 常量值（MS-RDPBCGR 2.2.8.1.1.1.1）
+                    const TRANSPORT_REQ: u16 = 0x0002;
+                    const TRANSPORT_RSP: u16 = 0x0004;
+                    const HEARTBEAT: u16 = 0x4000;
+                    if flags_hi == 0
+                        && flags & (TRANSPORT_REQ | TRANSPORT_RSP | HEARTBEAT) != 0
+                    {
+                        // Per [MS-RDPBCGR] 2.2.15 the Multitransport Request flows
+                        // server→client; REQ/RSP/HEARTBEAT arriving here are logged
+                        // and skipped (the tunnel lifecycle is driven by our own
+                        // request + the UDP socket, not by these PDUs).
+                        info!(
+                            flags,
+                            "Skipping security-flagged slow-path PDU (multitransport/heartbeat)"
+                        );
+                        return Ok(RunState::Continue);
+                    }
+                }
+
                 if self
                     .handle_x224(writer, io_channel_id, user_channel_id, message_channel_id, &bytes)
                     .await
@@ -1202,11 +1324,30 @@ impl RdpServer {
                             .get_channel_id_by_type::<dvc::DrdynvcServer>()
                             .context("DRDYNVC channel not found")?;
                         let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
+                        // P4: route EGFX through the UDP tunnel when it is ready.
+                        // mstsc demuxes DVC PDUs by channel id from BOTH transports
+                        // ([MS-RDPBCGR] 5.4.4); moving the whole EGFX channel keeps
+                        // its per-channel ordering intact. Backlog or tunnel loss
+                        // falls back to TCP for that frame.
+                        if crate::udp_transport::tunnel_ready() {
+                            match crate::udp_transport::send_global(data) {
+                                Ok(()) => {
+                                    debug!("EGFX frame routed via UDP tunnel");
+                                    continue;
+                                }
+                                Err(back) => {
+                                    // tunnel refused it — send the returned frame
+                                    // over TCP instead
+                                    writer.write_all(&back).await?;
+                                    continue;
+                                }
+                            }
+                        }
                         writer.write_all(&data).await?;
                     }
                 },
                 ServerEvent::CliprdrDriveTimeouts => {
-                    // ClawTank patch (#2148): best-effort sweep; never fail the session over it.
+                    // ClawRDP patch (#2148): best-effort sweep; never fail the session over it.
                     let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
                         continue;
                     };
@@ -1243,6 +1384,77 @@ impl RdpServer {
         Ok(RunState::Continue)
     }
 
+    /// Sends an Initiate Multitransport Request PDU (reliable RDPEUDP2 transport).
+    /// Per [MS-RDPBCGR] 5.4.1 this PDU rides the **message channel** (like
+    /// auto-detect), NOT the I/O channel — an I/O-channel delivery is a protocol
+    /// violation for mstsc ("Because of a protocol error ..."). Best-effort: a
+    /// client that doesn't support it just ignores the unknown PDU.
+    async fn send_multitransport_request<W: FramedWrite>(
+        writer: &mut Framed<W>,
+        message_channel_id: Option<u16>,
+        user_channel_id: u16,
+    ) {
+        // Without a negotiated message channel the client doesn't expect
+        // multitransport PDUs at all.
+        let Some(message_channel_id) = message_channel_id else {
+            debug!("no message channel negotiated; skipping Multitransport Request");
+            return;
+        };
+        use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+        use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
+
+        // Generate the binding tags here so the TCP PDU and the UDP tunnel
+        // validate against the exact same values.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let request_id = (nanos ^ (nanos >> 17)) as u32 | 1;
+        let mut security_cookie = [0u8; 16];
+        for (i, b) in security_chunk_iter(nanos).into_iter().take(16).enumerate() {
+            security_cookie[i] = b;
+        }
+        // The UDP tunnel validates the client's SYN cookieHash and TunnelCreate
+        // against these values.
+        crate::udp_transport::expect_tunnel(request_id, security_cookie);
+
+        let pdu = MultitransportRequestPdu {
+            security_header: BasicSecurityHeader {
+                flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+            },
+            request_id,
+            requested_protocol: RequestedProtocol::UdpFecR,
+            security_cookie,
+        };
+        let encoded = match ironrdp_core::encode_vec(&pdu) {
+            Ok(data) => data,
+            Err(e) => {
+                warn!(error = %e, "failed to encode Multitransport Request");
+                return;
+            }
+        };
+        // MCS SendData on the message channel (TPKT-wrapped) — the spec-mandated
+        // carrier for multitransport PDUs ([MS-RDPBCGR] 5.4.1). A bare write or an
+        // I/O-channel delivery would break framing/protocol for mstsc.
+        let mcs_pdu = SendDataIndication {
+            initiator_id: user_channel_id,
+            channel_id: message_channel_id,
+            user_data: encoded.into(),
+        };
+        let msg = match ironrdp_core::encode_vec(&X224(mcs_pdu)) {
+            Ok(data) => data,
+            Err(e) => {
+                warn!(error = %e, "failed to encode Multitransport Request MCS frame");
+                return;
+            }
+        };
+        if let Err(e) = writer.write_all(&msg).await {
+            warn!(error = %e, "failed to write Multitransport Request");
+        } else {
+            info!(request_id, "Multitransport Request sent (UDP reliable/RDPEUDP2)");
+        }
+    }
+
     async fn client_loop<R, W>(
         &mut self,
         reader: &mut Framed<R>,
@@ -1257,6 +1469,21 @@ impl RdpServer {
         W: FramedWrite,
     {
         debug!("Starting client loop");
+
+        // Bootstrap the UDP tunnel ([MS-RDPBCGR] 5.4.1): the GCC block advertised
+        // SOFTSYNC_TCP_TO_UDP, so the client processes this request, dials DTLS on
+        // our UDP port and runs RDPUDP2 (reliable) there. Input moves off TCP → no
+        // TCP head-of-line blocking on the input path. Graphics stay on TCP until
+        // the lossy/FEC channel lands (P4).
+        //
+        // OPT-IN ONLY (CLAWRDP_RDP_UDP=1). Real-mstsc incident 2026-12-27: with the
+        // request active, a client whose path can't carry UDP back (SNAT/NAS relay)
+        // hung at a white frozen screen dialing the tunnel. Default OFF until the
+        // interop is proven end-to-end on the user's actual network path.
+        if std::env::var("CLAWRDP_RDP_UDP").as_deref() == Ok("1") {
+            Self::send_multitransport_request(writer, message_channel_id, user_channel_id).await;
+        }
+
         let mut display_updates = self.display.lock().await.updates().await?;
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
@@ -1267,6 +1494,40 @@ impl RdpServer {
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
             loop {
+                // P4: tunnel-received client→server DVC payloads (EGFX acks etc.)
+                // are injected into the DRDYNVC processor exactly like TCP-arrived
+                // MCS data on the drdynvc channel. Drained each loop iteration.
+                {
+                    let mut this = this.lock().await;
+                    let payloads = crate::udp_transport::take_inbound_dvc();
+                    if !payloads.is_empty() {
+                        let Some(drdynvc_id) =
+                            this.get_channel_id_by_type::<dvc::DrdynvcServer>()
+                        else {
+                            continue;
+                        };
+                        for payload in payloads {
+                            let Some(svc) =
+                                this.static_channels.get_by_channel_id_mut(drdynvc_id)
+                            else {
+                                continue;
+                            };
+                            match svc.process(&payload) {
+                                Ok(response_pdus) => {
+                                    let response = server_encode_svc_messages(
+                                        response_pdus,
+                                        drdynvc_id,
+                                        user_channel_id,
+                                    )?;
+                                    writer.write_all(&response).await?;
+                                }
+                                Err(e) => {
+                                    debug!(error = %e, "tunnel DVC injection failed")
+                                }
+                            }
+                        }
+                    }
+                }
                 let (action, bytes) = reader.read_pdu().await?;
                 let mut this = this.lock().await;
                 match this
@@ -1380,7 +1641,7 @@ impl RdpServer {
                     Ok(CredentialDecision::Reject) => {
                         warn!("Credential validation rejected");
                         send_access_denied(result.io_channel_id, result.user_channel_id, writer).await?;
-                        bail!("credential validation rejected");
+                        Err(anyhow::Error::new(CredentialsRejected).context("credential validation rejected"))?;
                     }
                     Err(e) => {
                         error!(error = %e, "Credential validator backend error");
@@ -1507,6 +1768,12 @@ impl RdpServer {
         let encoder = UpdateEncoder::new(desktop_size, surface_flags, update_codecs, self.opts.max_request_size)
             .context("failed to initialize update encoder")?;
 
+        // ClawRDP patch: the client is authenticated and the session is about to start.
+        // This is the point where a new connection may replace the previous active session.
+        if let Some(handler) = &self.authenticated_handler {
+            handler();
+        }
+
         let state = self
             .client_loop(
                 reader,
@@ -1554,7 +1821,7 @@ impl RdpServer {
 
     async fn handle_fastpath(&mut self, input: FastPathInput) {
         for event in input.input_events().iter().copied() {
-            let mut handler = self.handler.lock().await;
+            let mut handler = self.handler.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 FastPathInputEvent::KeyboardEvent(flags, key) => {
                     handler.keyboard((key, flags).into());
@@ -1643,9 +1910,21 @@ impl RdpServer {
     }
 
     fn handle_message_channel_data(&mut self, data: SendDataRequest<'_>) {
-        // The MCS message channel currently carries only the auto-detect
-        // response. It is framed by a Basic Security Header (SEC_AUTODETECT_RSP),
-        // not a Share Control header.
+        // The MCS message channel carries auto-detect responses ([MS-RDPBCGR]
+        // 2.2.14) and multitransport responses ([MS-RDPBCGR] 2.2.15.2), both
+        // framed by a Basic Security Header, not a Share Control header.
+        if let Ok(resp) = decode::<rdp::multitransport::MultitransportResponsePdu>(
+            data.user_data.as_ref(),
+        ) {
+            info!(
+                request_id = resp.request_id,
+                hr_response = resp.hr_response,
+                "Multitransport Response received (UDP tunnel bootstrap result)"
+            );
+            // The tunnel lifecycle is driven by the UDP socket itself; the TCP-side
+            // response is informational (hr != 0 just means the client gave up).
+            return;
+        }
         match decode::<rdp::autodetect::AutoDetectRspPdu>(data.user_data.as_ref()) {
             Ok(pdu) => {
                 if let Some(ref mut ad) = self.autodetect {
@@ -1714,7 +1993,7 @@ impl RdpServer {
 
     async fn handle_input_event(&mut self, input: InputEventPdu) {
         for event in input.0 {
-            let mut handler = self.handler.lock().await;
+            let mut handler = self.handler.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 ironrdp_pdu::input::InputEvent::ScanCode(key) => {
                     handler.keyboard((key.key_code, key.flags).into());
@@ -1750,9 +2029,10 @@ impl RdpServer {
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
         loop {
-            let (new_framed, result) = ironrdp_acceptor::accept_finalize(framed, &mut acceptor)
-                .await
-                .context("failed to accept client during finalize")?;
+            let (new_framed, result) = with_auth_context(
+                ironrdp_acceptor::accept_finalize(framed, &mut acceptor).await,
+                "failed to accept client during finalize",
+            )?;
 
             let (mut reader, mut writer) = split_tokio_framed(new_framed);
 

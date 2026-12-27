@@ -1,8 +1,8 @@
 # Beta testing guide (0.9)
 
-Thank you for testing ClawTank. Automated tests cover the protocol, security, clipboard, file transfer and agent API. Every CI run also checks a real FreeRDP client. What still needs checking is **real clients on real networks**, done by people who haven't seen ClawTank before.
+Thank you for testing ClawRDP. Automated tests cover the protocol, security, clipboard, file transfer and agent API. Every CI run also checks a real FreeRDP client. What still needs checking is **real clients on real networks**, done by people who haven't seen ClawRDP before.
 
-Work through the sections that fit your setup. Each one takes 5–15 minutes. Report every result, **passes included**, with the [Beta test report](https://github.com/HMAKT99/ClawTank/issues/new?template=beta_report.yml) issue form. One report per section is ideal.
+Work through the sections that fit your setup. Each one takes 5–15 minutes. Report every result, **passes included**, with the [Beta test report](https://github.com/HMAKT99/ClawRDP/issues/new?template=beta_report.yml) issue form. One report per section is ideal.
 
 ## Before you start
 
@@ -21,7 +21,7 @@ Work through the sections that fit your setup. Each one takes 5–15 minutes. Re
 - whether the Mac has a monitor attached or is headless
 
 **If something fails:**
-1. Choose **ClawTank menu → Export Diagnostics…** and attach the zip. It contains no passwords or keys.
+1. Choose **ClawRDP menu → Export Diagnostics…** and attach the zip. It contains no passwords or keys.
 2. Include the time it happened. **Connection Log…** in the menu helps you find it.
 3. Add a screenshot if something looks wrong.
 
@@ -34,7 +34,7 @@ Work through the sections that fit your setup. Each one takes 5–15 minutes. Re
 
 ## 1. Install (most important)
 Follow only the [README's Install section](../README.md#install). Don't use any other help.
-1. Download the DMG from [Releases](https://github.com/HMAKT99/ClawTank/releases). Check it: run `shasum -a 256 ~/Downloads/ClawTank-*.dmg` and compare the result with `SHA256SUMS`.
+1. Download the DMG from [Releases](https://github.com/HMAKT99/ClawRDP/releases). Check it: run `shasum -a 256 ~/Downloads/ClawRDP-*.dmg` and compare the result with `SHA256SUMS`.
 2. Drag it to Applications and open it. Use **Open Anyway** when macOS blocks it.
 3. Complete setup: Screen Recording, Accessibility, password.
 
@@ -76,7 +76,7 @@ Follow only the [README's Install section](../README.md#install). Don't use any 
   - formatted text (TextEdit ↔ Word/WordPad)
   - a web page selection (Safari ↔ Edge/Chrome)
   - an image (Preview ↔ Paint/Photos)
-- **Files:** copy a folder in Explorer and paste it in Finder, and the reverse. Also try one large file (over 1 GB). Files sent to the Mac land in `~/Downloads/ClawTank`.
+- **Files:** copy a folder in Explorer and paste it in Finder, and the reverse. Also try one large file (over 1 GB). Files sent to the Mac land in `~/Downloads/ClawRDP`.
 
 ## 6. Headless Mac mini (if you have one)
 With no monitor or dummy plug attached and Display set to **Automatic**, connect from a laptop.
@@ -91,7 +91,7 @@ With no monitor or dummy plug attached and Display set to **Automatic**, connect
 
 ## 8. Security spot checks
 - With **Settings → Security → Only allow connections from my local network** on (the default), a connection from outside your network should fail.
-- Five wrong passwords in a row should block your address for 5 minutes. The Connection Log should show it.
+- Twenty wrong passwords in a row should block your address for 5 minutes. The Connection Log should show it.
 - If you find a vulnerability, **don't open a public issue**. See [SECURITY.md](../SECURITY.md).
 
 ## 9. Agent API (optional, for AI-agent users)

@@ -1,6 +1,6 @@
 included:
-  - app/ClawTank
-  - app/ClawTankTests
+  - app/ClawRDP
+  - app/ClawRDPTests
 excluded:
   - app/build
 line_length:

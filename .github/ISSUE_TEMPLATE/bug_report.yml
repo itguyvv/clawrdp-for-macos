@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! Please check the [Troubleshooting](https://github.com/HMAKT99/ClawTank#troubleshooting) table and [Known limitations](https://github.com/HMAKT99/ClawTank#known-limitations) first.
-        **Security issues:** don't file them here. Use [private reporting](https://github.com/HMAKT99/ClawTank/security/advisories/new).
+        Thanks for reporting! Please check the [Troubleshooting](https://github.com/HMAKT99/ClawRDP#troubleshooting) table and [Known limitations](https://github.com/HMAKT99/ClawRDP#known-limitations) first.
+        **Security issues:** don't file them here. Use [private reporting](https://github.com/HMAKT99/ClawRDP/security/advisories/new).
   - type: textarea
     id: what
     attributes:
@@ -26,8 +26,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: ClawTank version
-      description: Shown at the bottom of the ClawTank menu.
+      label: ClawRDP version
+      description: Shown at the bottom of the ClawRDP menu.
       placeholder: "0.9.0"
     validations:
       required: true
@@ -56,4 +56,4 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: Attach the zip from **ClawTank menu → Export Diagnostics…** (it contains no secrets), plus screenshots if useful.
+      description: Attach the zip from **ClawRDP menu → Export Diagnostics…** (it contains no secrets), plus screenshots if useful.

@@ -3,7 +3,7 @@
 #
 # macOS ties Screen Recording / Accessibility grants to an app's code signature. Ad-hoc
 # signatures change on every build, so grants would be lost after each rebuild. This creates
-# a self-signed "ClawTank Dev" identity in a *separate* keychain with its own random password
+# a self-signed "ClawRDP Dev" identity in a *separate* keychain with its own random password
 # (your login keychain is never touched or unlocked), and signs the app with it.
 #
 #   scripts/dev-signing.sh setup          # idempotent; creates the keychain + identity
@@ -13,8 +13,8 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 state="$repo/build/dev-signing"
-keychain="$HOME/Library/Keychains/clawtank-dev.keychain-db"
-name="ClawTank Dev"
+keychain="$HOME/Library/Keychains/clawrdp-dev.keychain-db"
+name="ClawRDP Dev"
 
 password() { cat "$state/keychain-password"; }
 
@@ -44,13 +44,21 @@ setup() {
         -addext "basicConstraints=critical,CA:false" \
         -addext "keyUsage=critical,digitalSignature" \
         -addext "extendedKeyUsage=critical,codeSigning" 2>/dev/null
-    # `security` wants a PKCS#1 ("traditional") RSA key; OpenSSL 3 writes PKCS#8 by default.
-    openssl rsa -in "$tmp/key.pem" -out "$tmp/key-rsa.pem" -traditional 2>/dev/null
+    # `security` wants a PKCS#1 ("traditional") RSA key; OpenSSL 3 writes PKCS#8 by default,
+    # while LibreSSL's `rsa` already writes PKCS#1 and does not understand -traditional.
+    openssl rsa -in "$tmp/key.pem" -out "$tmp/key-rsa.pem" 2>/dev/null
+    if ! grep -q "BEGIN RSA PRIVATE KEY" "$tmp/key-rsa.pem"; then
+        openssl rsa -in "$tmp/key.pem" -out "$tmp/key-rsa.pem" -traditional 2>/dev/null
+    fi
     security import "$tmp/key-rsa.pem" -k "$keychain" -t priv -f openssl -T /usr/bin/codesign >/dev/null
     security import "$tmp/cert.pem" -k "$keychain" -t cert -f openssl >/dev/null
+    # CRITICAL: trust the self-signed certificate. Without this, tccd refuses to
+    # anchor TCC records to the app (no Screen Recording/Accessibility list entry,
+    # no prompt) because the signature chain fails policy evaluation.
+    security add-trusted-cert -r trustRoot -k "$keychain" "$tmp/cert.pem"
+    cp "$tmp/cert.pem" "$state/ClawRDPDev.cer.pem"
     # Let codesign use the key without a GUI prompt.
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(password)" "$keychain" >/dev/null
-    cp "$tmp/cert.pem" "$state/ClawTankDev.cer.pem"
 
     [[ -n "$(identity_hash)" ]] || { echo "error: identity not found after import" >&2; exit 1; }
     echo "created dev signing identity: $name ($(identity_hash)) in $keychain"
@@ -71,13 +79,14 @@ sign() {
     trap "security list-keychains -d user -s $(printf '%q ' "${original[@]}")" RETURN
     security list-keychains -d user -s "${original[@]}" "$keychain"
     # Nested executables first (the MCP shim), then the app that seals them.
-    local helper="$app/Contents/MacOS/clawtank-mcp"
+    local ent="$repo/packaging/ClawRDP.entitlements"
+    local helper="$app/Contents/MacOS/clawrdp-mcp"
     if [[ -f "$helper" ]]; then
-        codesign --force --sign "$(identity_hash)" --keychain "$keychain" \
-            --options runtime --timestamp=none "$helper"
+        codesign --force --entitlements "$ent" --sign "$(identity_hash)" --keychain "$keychain" \
+            --timestamp=none "$helper"
     fi
-    codesign --force --sign "$(identity_hash)" --keychain "$keychain" \
-        --options runtime --timestamp=none "$app"
+    codesign --force --entitlements "$ent" --sign "$(identity_hash)" --keychain "$keychain" \
+        --timestamp=none "$app"
     codesign --verify --strict "$app"
     echo "signed $app with $name"
 }

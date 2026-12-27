@@ -5,14 +5,14 @@ A fresh Mac goes from DMG to first connection in under 2 minutes by following on
 
 ## Scope
 ### Core (Rust)
-- **Failed-login lockout:** 5 failed logins from one IP within 5 minutes block that IP for 5 minutes, enforced before TLS in the accept loop. Lockouts are reported to the host.
+- **Failed-login lockout:** 20 failed logins from one IP within 5 minutes block that IP for 5 minutes, enforced before TLS in the accept loop. Lockouts are reported to the host.
 - **Refusal reasons:** `Rejected` events carry why the peer was refused: `lan-only`, `allowlist` or `locked-out`.
 - **Allowlist:** optional list of IPs/CIDRs; when set, only those may connect (still subject to LAN-only unless that's off).
 - **Disconnect the current client:** `ct_server_disconnect_client` sends `ServerEvent::Quit` to the session; the server keeps listening.
 - **Change the password live:** `ct_server_set_credentials` goes through `ServerEvent::SetCredentials`, with no restart.
 
 ### App services (Swift)
-- **`AuditLog`:** JSON lines in `~/Library/Application Support/ClawTank/audit.log` with time, peer IP, user and outcome. It covers connected, disconnected, failed login, refused (with reason) and locked out. Rotates at 1 MB. Never stores secrets.
+- **`AuditLog`:** JSON lines in `~/Library/Application Support/ClawRDP/audit.log` with time, peer IP, user and outcome. It covers connected, disconnected, failed login, refused (with reason) and locked out. Rotates at 1 MB. Never stores secrets.
 - **`PowerAssertions`:** while a client is connected, prevents idle system and display sleep (`IOPMAssertionCreateWithName`). Optional setting, default on.
 - **`LoginItem`:** `SMAppService.mainApp` register/unregister with live status.
 - **`AppSettings`:** a UserDefaults-backed model:
@@ -44,7 +44,7 @@ A fresh Mac goes from DMG to first connection in under 2 minutes by following on
 Audio, clipboard and file transfer settings arrive with their features (Phases 6–7); no placeholder toggles.
 
 ## Tests
-- **Rust:** lockout state machine; allowlist matching (IPv4/IPv6 CIDR); end-to-end showing that 5 bad passwords lock out the IP, the next connection is refused before TLS, a good password still works from another IP (or after expiry, simulated), and disconnect-client keeps the listener up.
+- **Rust:** lockout state machine; allowlist matching (IPv4/IPv6 CIDR); end-to-end showing that 20 bad passwords lock out the IP, the next connection is refused before TLS, a good password still works from another IP (or after expiry, simulated), and disconnect-client keeps the listener up.
 - **Swift:**
   - audit log append, read, rotate and redaction
   - password strength rules

@@ -1,0 +1,62 @@
+// Runs the InputInjector on its own serial queue: input arrives on the core's network thread
+// and must never wait on anything; ordering is preserved by the serial queue.
+
+import ApplicationServices
+import Foundation
+
+final class InputPipeline: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "dev.clawrdp.input", qos: .userInteractive)
+    private let injector: InputInjector
+    private var trusted = false
+    private var lastTrustCheck = 0.0
+
+    init(swapControlCommand: Bool, poster: EventPoster = SystemEventPoster()) {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        injector = InputInjector(
+            mapper: CoordinateMapper(sessionWidth: bounds.width, sessionHeight: bounds.height, displayBounds: bounds),
+            swapControlCommand: swapControlCommand, poster: poster)
+    }
+
+    func handle(_ input: ClientInput) {
+        queue.async { [self] in
+            // CGEvent posting silently does nothing without Accessibility; re-check now and then
+            // so a grant made mid-session starts working without a reconnect.
+            let now = ProcessInfo.processInfo.systemUptime
+            if !trusted, now - lastTrustCheck > 2 {
+                trusted = AXIsProcessTrusted()
+                lastTrustCheck = now
+            }
+            if trusted {
+                injector.handle(input)
+                if case .touch(_, let flags, _, _) = input, flags & 0x0001 != 0 {
+                    // Press-and-hold fires only if the finger stays still; tick checks that.
+                    self.queue.asyncAfter(deadline: .now() + InputInjector.longPressDelay + 0.05) { [self] in
+                        injector.tick()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Session started or resized: map client coordinates onto the display being shown.
+    func setSession(width: Int, height: Int, displayBounds bounds: CGRect) {
+        queue.async { [self] in
+            injector.mapper = CoordinateMapper(sessionWidth: Double(width), sessionHeight: Double(height),
+                                               displayBounds: bounds)
+        }
+    }
+
+    func setSwapControlCommand(_ swap: Bool) {
+        queue.async { [self] in injector.swapControlCommand = swap }
+    }
+
+    /// Lifts all held keys and buttons (session ended).
+    func releaseAll() {
+        queue.async { [self] in injector.releaseAll() }
+    }
+
+    /// Session pixels per display point, for cursor scaling.
+    func currentScale() -> Double {
+        queue.sync { injector.mapper.scale }
+    }
+}

@@ -1,5 +1,5 @@
-module ClawTankCore {
-    header "clawtank_core.h"
-    link "clawtank_core"
+module ClawRDPCore {
+    header "clawrdp_core.h"
+    link "clawrdp_core"
     export *
 }

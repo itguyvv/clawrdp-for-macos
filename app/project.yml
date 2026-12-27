@@ -1,6 +1,6 @@
-name: ClawTank
+name: ClawRDP
 options:
-  bundleIdPrefix: dev.clawtank
+  bundleIdPrefix: dev.clawrdp
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
@@ -17,53 +17,53 @@ settings:
     SWIFT_INCLUDE_PATHS: $(SRCROOT)/../core/include
     LIBRARY_SEARCH_PATHS: $(SRCROOT)/../core/target/release
 targets:
-  ClawTank:
+  ClawRDP:
     type: application
     platform: macOS
-    sources: [ClawTank]
+    sources: [ClawRDP]
     info:
-      path: ClawTank/Info.plist
+      path: ClawRDP/Info.plist
       properties:
-        CFBundleDisplayName: ClawTank
-        CFBundleShortVersionString: "0.9.0"
-        CFBundleVersion: "9"
+        CFBundleDisplayName: ClawRDP
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
-        NSHumanReadableCopyright: "Copyright © 2026 ClawTank contributors. Apache-2.0."
+        NSHumanReadableCopyright: "Copyright © 2026 ClawRDP contributors. Apache-2.0."
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.clawtank.ClawTank
-        SWIFT_OBJC_BRIDGING_HEADER: ClawTank/Private/ClawTank-Bridging-Header.h
+        PRODUCT_BUNDLE_IDENTIFIER: dev.clawrdp.ClawRDP
+        SWIFT_OBJC_BRIDGING_HEADER: ClawRDP/Private/ClawRDP-Bridging-Header.h
         # System libs the Rust staticlib needs (from `cargo rustc --release -- --print native-static-libs`).
-        OTHER_LDFLAGS: ["-lclawtank_core", "-lz", "-liconv", "-framework", "CoreFoundation", "-framework", "Security", "-framework", "SystemConfiguration"]
+        OTHER_LDFLAGS: ["-lclawrdp_core", "-lz", "-liconv", "-framework", "CoreFoundation", "-framework", "Security", "-framework", "SystemConfiguration"]
     postBuildScripts:
-      # The MCP shim (Rust, built by `make core`) ships inside the app: Contents/MacOS/clawtank-mcp.
-      - name: Embed clawtank-mcp
+      # The MCP shim (Rust, built by `make core`) ships inside the app: Contents/MacOS/clawrdp-mcp.
+      - name: Embed clawrdp-mcp
         script: |
           set -e
-          dest="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/clawtank-mcp"
-          cp "$SRCROOT/../core/target/release/clawtank-mcp" "$dest"
+          dest="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/clawrdp-mcp"
+          cp "$SRCROOT/../core/target/release/clawrdp-mcp" "$dest"
           codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" --options runtime --timestamp=none "$dest"
         inputFiles:
-          - $(SRCROOT)/../core/target/release/clawtank-mcp
+          - $(SRCROOT)/../core/target/release/clawrdp-mcp
         outputFiles:
-          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/clawtank-mcp
-  ClawTankTests:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/clawrdp-mcp
+  ClawRDPTests:
     type: bundle.unit-test
     platform: macOS
-    sources: [ClawTankTests]
+    sources: [ClawRDPTests]
     dependencies:
-      - target: ClawTank
+      - target: ClawRDP
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
         BUNDLE_LOADER: $(TEST_HOST)
-        TEST_HOST: $(BUILT_PRODUCTS_DIR)/ClawTank.app/Contents/MacOS/ClawTank
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/ClawRDP.app/Contents/MacOS/ClawRDP
 schemes:
-  ClawTank:
+  ClawRDP:
     build:
       targets:
-        ClawTank: all
-        ClawTankTests: [test]
+        ClawRDP: all
+        ClawRDPTests: [test]
     test:
-      targets: [ClawTankTests]
+      targets: [ClawRDPTests]
