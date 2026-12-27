@@ -72,7 +72,7 @@ scripts/package-mcpb.sh "$version" "$app/Contents/MacOS/clawrdp-mcp" "$mcpb" >/d
     echo
     # The summary above the per-phase "###" details; the full list stays in CHANGELOG.md.
     awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^##/ {exit} on' CHANGELOG.md
-    echo "Full list of changes: [CHANGELOG.md](https://github.com/HMAKT99/ClawRDP/blob/v$version/CHANGELOG.md)."
+    echo "Full list of changes: [CHANGELOG.md](https://github.com/itguyvv/clawrdp-for-macos/blob/v$version/CHANGELOG.md)."
     echo
     echo "## Install"
     echo

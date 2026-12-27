@@ -4,7 +4,7 @@ ClawRDP gives remote control of a Mac, so security bugs are our top priority.
 
 ## Reporting a vulnerability
 
-**Please don't open a public issue.** Report privately through [GitHub private vulnerability reporting](https://github.com/HMAKT99/ClawRDP/security/advisories/new) (Security tab → *Report a vulnerability*). Include:
+**Please don't open a public issue.** Report privately through [GitHub private vulnerability reporting](https://github.com/itguyvv/clawrdp-for-macos/security/advisories/new) (Security tab → *Report a vulnerability*). Include:
 - the ClawRDP version and macOS version
 - the client used, if relevant
 - steps to reproduce, and the impact

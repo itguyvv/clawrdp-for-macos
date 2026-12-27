@@ -132,6 +132,6 @@ open app/build/Build/Products/Release/ClawRDP.app
 
 ## 致谢与许可
 
-本项目基于 [HMAKT99](https://github.com/HMAKT99) 及贡献者开发的 [ClawRDP](https://github.com/HMAKT99/ClawRDP) 定制，针对无显示器的 Mac mini 使用场景进行了改进。协议实现基于 [IronRDP](https://github.com/Devolutions/IronRDP)，编解码测试使用 [FreeRDP](https://github.com/FreeRDP/FreeRDP) 参考数据。
+本项目基于 [HMAKT99](https://github.com/HMAKT99) 及贡献者开发的 [ClawTank](https://github.com/HMAKT99/ClawTank) 定制，针对无显示器的 Mac mini 使用场景进行了改进。协议实现基于 [IronRDP](https://github.com/Devolutions/IronRDP)，编解码测试使用 [FreeRDP](https://github.com/FreeRDP/FreeRDP) 参考数据。
 
 采用 [Apache License 2.0](LICENSE)，详见[第三方声明](THIRD_PARTY_NOTICES.md)。

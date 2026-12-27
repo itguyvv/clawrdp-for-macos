@@ -2,7 +2,7 @@
 
 Thank you for testing ClawRDP. Automated tests cover the protocol, security, clipboard, file transfer and agent API. Every CI run also checks a real FreeRDP client. What still needs checking is **real clients on real networks**, done by people who haven't seen ClawRDP before.
 
-Work through the sections that fit your setup. Each one takes 5–15 minutes. Report every result, **passes included**, with the [Beta test report](https://github.com/HMAKT99/ClawRDP/issues/new?template=beta_report.yml) issue form. One report per section is ideal.
+Work through the sections that fit your setup. Each one takes 5–15 minutes. Report every result, **passes included**, with the [Beta test report](https://github.com/itguyvv/clawrdp-for-macos/issues/new?template=beta_report.yml) issue form. One report per section is ideal.
 
 ## Before you start
 
@@ -34,7 +34,7 @@ Work through the sections that fit your setup. Each one takes 5–15 minutes. Re
 
 ## 1. Install (most important)
 Follow only the [README's Install section](../README.md#install). Don't use any other help.
-1. Download the DMG from [Releases](https://github.com/HMAKT99/ClawRDP/releases). Check it: run `shasum -a 256 ~/Downloads/ClawRDP-*.dmg` and compare the result with `SHA256SUMS`.
+1. Download the DMG from [Releases](https://github.com/itguyvv/clawrdp-for-macos/releases). Check it: run `shasum -a 256 ~/Downloads/ClawRDP-*.dmg` and compare the result with `SHA256SUMS`.
 2. Drag it to Applications and open it. Use **Open Anyway** when macOS blocks it.
 3. Complete setup: Screen Recording, Accessibility, password.
 

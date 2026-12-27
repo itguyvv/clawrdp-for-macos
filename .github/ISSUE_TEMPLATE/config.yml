@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
-    url: https://github.com/HMAKT99/ClawRDP/security/advisories/new
+    url: https://github.com/itguyvv/clawrdp-for-macos/security/advisories/new
     about: Please report vulnerabilities privately, not as a public issue.
   - name: Troubleshooting guide
     url: https://github.com/itguyvv/clawrdp-for-macos#troubleshooting

@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for reporting! Please check the [Troubleshooting](https://github.com/itguyvv/clawrdp-for-macos#troubleshooting) table and [Known limitations](https://github.com/itguyvv/clawrdp-for-macos#known-limitations) first.
-        **Security issues:** don't file them here. Use [private reporting](https://github.com/HMAKT99/ClawRDP/security/advisories/new).
+        **Security issues:** don't file them here. Use [private reporting](https://github.com/itguyvv/clawrdp-for-macos/security/advisories/new).
   - type: textarea
     id: what
     attributes:

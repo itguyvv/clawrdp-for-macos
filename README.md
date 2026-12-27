@@ -132,6 +132,6 @@ Run `make test` for the Rust and Swift suites or `make test-core` for Rust only.
 
 ## Attribution and license
 
-This project is a customized fork of [ClawRDP](https://github.com/HMAKT99/ClawRDP) by [HMAKT99](https://github.com/HMAKT99) and contributors, adapted for headless Mac mini setups. It builds on [IronRDP](https://github.com/Devolutions/IronRDP) and uses codec reference vectors from [FreeRDP](https://github.com/FreeRDP/FreeRDP).
+This project is a customized fork of [ClawTank](https://github.com/HMAKT99/ClawTank) by [HMAKT99](https://github.com/HMAKT99) and contributors, adapted for headless Mac mini setups. It builds on [IronRDP](https://github.com/Devolutions/IronRDP) and uses codec reference vectors from [FreeRDP](https://github.com/FreeRDP/FreeRDP).
 
 Released under the [Apache License 2.0](LICENSE). See [Third-party notices](THIRD_PARTY_NOTICES.md).

@@ -13,7 +13,7 @@ metadata:
     "openclaw":
       {
         "emoji": "🦞",
-        "homepage": "https://github.com/HMAKT99/ClawRDP",
+        "homepage": "https://github.com/itguyvv/clawrdp-for-macos",
         "os": ["darwin"],
         "requires": { "bins": ["curl"], "env": ["CLAWRDP_AGENT_TOKEN"] },
         "primaryEnv": "CLAWRDP_AGENT_TOKEN",
@@ -23,11 +23,11 @@ metadata:
 
 # ClawRDP: see and drive this Mac
 
-[ClawRDP](https://github.com/HMAKT99/ClawRDP) is a free, open-source (Apache-2.0) RDP server for macOS. Its Agent API lets an agent running **on the same Mac** take screenshots and use the keyboard and mouse. The API listens on `127.0.0.1:3390` only; other machines can't reach it.
+[ClawRDP](https://github.com/itguyvv/clawrdp-for-macos) is a free, open-source (Apache-2.0) RDP server for macOS. Its Agent API lets an agent running **on the same Mac** take screenshots and use the keyboard and mouse. The API listens on `127.0.0.1:3390` only; other machines can't reach it.
 
 ## Setup (once, done by the person)
 
-1. Install ClawRDP from [Releases](https://github.com/HMAKT99/ClawRDP/releases) and finish its setup (Screen Recording and Accessibility).
+1. Install ClawRDP from [Releases](https://github.com/itguyvv/clawrdp-for-macos/releases) and finish its setup (Screen Recording and Accessibility).
 2. **ClawRDP → Settings → Agents**: turn on **Allow AI agents to control this Mac**, type a name (for example `OpenClaw`) and click **Create Token**.
 3. Give the token to OpenClaw as `CLAWRDP_AGENT_TOKEN`, for example in `openclaw.json`:
 
