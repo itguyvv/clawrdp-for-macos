@@ -2,6 +2,7 @@
 // connect. Permission steps watch the grant live, so the user never has to come back and click
 // "check again".
 
+import AppKit
 import ApplicationServices
 import SwiftUI
 
@@ -42,7 +43,17 @@ struct OnboardingView: View {
     @ViewBuilder private var content: some View {
         switch step {
         case .welcome:
-            Header(title: "Welcome to ClawRDP", symbol: "display")
+            HStack(spacing: 12) {
+                if let icon = NSImage(named: NSImage.applicationIconName) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 64, height: 64)
+                        .accessibilityHidden(true)
+                }
+                Text("Welcome to ClawRDP")
+                    .font(.title.bold())
+                    .accessibilityAddTraits(.isHeader)
+            }
             Text("ClawRDP lets you reach this Mac from any standard Remote Desktop client — Windows, " +
                  "Mac, iPad, iPhone or Linux — with a crisp, fast, full desktop. It works only on your " +
                  "local network unless you change that, and nothing goes through any cloud.")

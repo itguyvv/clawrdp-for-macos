@@ -1,4 +1,7 @@
-<h1 align="center">ClawRDP for macOS</h1>
+<h1 align="center">
+  <img src="docs/media/clawrdp.svg" alt="" width="108" height="108"><br>
+  ClawRDP for macOS
+</h1>
 
 <p align="center">
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>

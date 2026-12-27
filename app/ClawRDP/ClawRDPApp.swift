@@ -78,6 +78,10 @@ private struct MenuBarIcon: View {
     var body: some View {
         if let agent = agents.activeAgent {
             Image(systemName: "cursorarrow.rays").accessibilityLabel("ClawRDP: agent \(agent) is in control")
+        } else if case .listening = server.status, let mark = NSImage(named: "MenuBarIcon") {
+            Image(nsImage: mark)
+                .renderingMode(.template)
+                .accessibilityLabel("ClawRDP: \(server.statusText)")
         } else {
             Image(systemName: server.menuBarSymbol)
                 .accessibilityLabel("ClawRDP: \(server.statusText)")

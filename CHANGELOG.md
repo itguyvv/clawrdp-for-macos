@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- A ClawRDP app icon for Finder and the setup guide, plus a monochrome menu bar
+  icon when the server is ready for a connection.
+
 ## [1.0.1] — 2026-12-27
 
 Stability release. Reverts the experimental H.264 forcing and pointer-position echo,
