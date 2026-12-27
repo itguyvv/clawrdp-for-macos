@@ -480,10 +480,8 @@ pub fn start(config: ServerConfig, sink: EventSink, input: InputSink) -> Result<
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
 
-    // UDP tunnel (MS-RDPEUDP): DTLS 1.2 + RDPUDP2 v3 on the same port/udp with the
-    // same certificate as the TCP TLS handshake. Any tunnel failure only ends the
-    // tunnel thread — the TCP session is never affected (the client falls back to
-    // TCP per [MS-RDPBCGR] 5.3).
+    // Experimental reliable tunnel (MS-RDPEMT): RDPUDP2 v3 with stream TLS on the
+    // same UDP port number and with the same certificate as the main TCP session.
     //
     // OPT-IN (CLAWRDP_RDP_UDP=1): the listener is passive, but the whole UDP
     // feature set stays off by default after the 2026-12-27 white-screen incident

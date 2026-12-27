@@ -15,9 +15,9 @@
 //! 4. Inside TLS: RDPTUNNEL framing. The client sends RDP_TUNNEL_CREATEREQUEST
 //!    (requestId + reserved + securityCookie); we validate both against the TCP-side
 //!    request and answer RDP_TUNNEL_CREATERESPONSE (hrResponse = S_OK).
-//! 5. From then on RDP_TUNNEL_DATA carries **DVC PDUs** (EGFX etc.) — *not* fastpath
-//!    input. Routing DVC/EGFX through this tunnel is P4; for now tunnel traffic is
-//!    validated and dropped, graphics stay on TCP (mstsc resumes TCP per soft-sync).
+//! 5. The experimental graphics route passes DVC data through RDP_TUNNEL_DATA.
+//!    Windows interoperability also depends on completing DVC Soft-Sync and
+//!    keeping each channel ordered when a tunnel becomes unavailable.
 //!
 //! Failure of any step only ends this tunnel; the TCP session never depends on it.
 
@@ -57,6 +57,7 @@ static TUNNEL_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static GLOBAL_DVC: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 static GLOBAL_DVC_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const GLOBAL_DVC_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Client→server DVC payloads (EGFX acks etc.) received over the tunnel, to be
 /// injected into the session's DRDYNVC processor by `server.rs`.
@@ -225,6 +226,8 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
     socket.send_to(&synack, peer).map_err(|e| format!("send SYNACK: {e}"))?;
 
     let mut rudp = RdpUdp2Server::accepted(mtu, consts::RECEIVE_WINDOW);
+    let handshake_started = Instant::now();
+    let mut next_retransmit = handshake_started + RETRANSMIT_INTERVAL;
 
     // -- Phase 3: TLS over the reliable channel (stream TLS, memory-BIO bridging).
     let io = TunnelIo::new(mtu);
@@ -241,10 +244,15 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
         }
         tls.flush().map_err(|e| format!("flush: {e}"))?;
         flush_outbound(socket, peer, &mut rudp, tls.get_mut());
-        if !pump_socket(socket, peer, &mut rudp, tls.get_mut(), Duration::from_millis(100))? {
-            return Err("connection lost during TLS handshake".into());
-        }
-        if started.elapsed() > Duration::from_secs(20) {
+        pump_socket(
+            socket,
+            peer,
+            &mut rudp,
+            tls.get_mut(),
+            &mut next_retransmit,
+            Duration::from_millis(100),
+        )?;
+        if handshake_started.elapsed() > Duration::from_secs(20) {
             return Err("TLS handshake timeout (RDPEMT_SETUP_TIMEOUT)".into());
         }
     }
@@ -317,7 +325,14 @@ fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
         }
 
         // Deliver any datagrams that arrived while we processed TLS.
-        if pump_socket(socket, peer, &mut rudp, tls.get_mut(), Duration::from_millis(20))? {
+        if pump_socket(
+            socket,
+            peer,
+            &mut rudp,
+            tls.get_mut(),
+            &mut next_retransmit,
+            Duration::from_millis(20),
+        )? {
             last_rx = Instant::now();
         }
 
@@ -483,25 +498,28 @@ fn flush_outbound(
     }
 }
 
-/// Receives datagrams for up to `wait` (or until the RDPUDP2 retransmission timer
-/// fires), feeds them into the tunnel state. Returns Ok(false) when the peer is
-/// gone (socket error).
+/// Polls the peer for up to `wait` and drives the tunnel's persistent retransmission timer.
+/// Returns true when a peer datagram arrived and false when the poll elapsed.
 fn pump_socket(
     socket: &UdpSocket,
     peer: SocketAddr,
     rudp: &mut RdpUdp2Server,
     io: &mut TunnelIo,
+    next_retransmit: &mut Instant,
     wait: Duration,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + wait;
-    let mut next_retransmit = Instant::now() + Duration::from_millis(300);
     loop {
+        let now = Instant::now();
+        if now >= *next_retransmit {
+            for dgram in rudp.retransmit_all() {
+                socket.send_to(&dgram, peer).ok();
+            }
+            *next_retransmit = now + RETRANSMIT_INTERVAL;
+        }
         let mut buf = [0u8; 2048];
         match socket.recv_from(&mut buf) {
-            Ok((n, from)) => {
-                if from != peer {
-                    continue;
-                }
+            Ok((n, from)) if from == peer => {
                 let outcome = rudp.feed(&mut buf[..n]);
                 for dgram in &outcome.transmit {
                     socket.send_to(dgram, peer).ok();
@@ -511,18 +529,12 @@ fn pump_socket(
                 }
                 return Ok(true);
             }
+            Ok(_) => {}
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(format!("recv: {e}")),
         }
-        let now = Instant::now();
-        if now >= next_retransmit {
-            for dgram in rudp.retransmit_all() {
-                socket.send_to(&dgram, peer).ok();
-            }
-            next_retransmit = now + Duration::from_millis(300);
-        }
         if Instant::now() >= deadline {
-            return Ok(true);
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -533,6 +545,41 @@ mod tests {
     use super::*;
     use crate::rdpudp2::seq16;
     use std::net::{SocketAddr, UdpSocket};
+
+    #[test]
+    fn idle_udp_polls_do_not_reset_the_retransmit_deadline() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let peer = client.local_addr().unwrap();
+        let mut rudp = RdpUdp2Server::accepted(consts::MTU, consts::RECEIVE_WINDOW);
+        let mut io = TunnelIo::new(consts::MTU);
+        let lost_packet = rudp.send_data(b"simulated dropped datagram");
+        let mut retry_at = Instant::now() + Duration::from_secs(5);
+        let original_deadline = retry_at;
+
+        for _ in 0..2 {
+            let received = pump_socket(&socket, peer, &mut rudp, &mut io, &mut retry_at, Duration::ZERO).unwrap();
+            assert!(!received);
+            assert_eq!(retry_at, original_deadline);
+        }
+
+        retry_at = Instant::now();
+        let received = pump_socket(&socket, peer, &mut rudp, &mut io, &mut retry_at, Duration::ZERO).unwrap();
+        assert!(!received);
+        let mut buf = [0u8; 2048];
+        let (n, from) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(from, socket.local_addr().unwrap());
+        assert_eq!(&buf[..n], lost_packet);
+
+        client.send_to(&lost_packet, from).unwrap();
+        let received = pump_socket(
+            &socket, peer, &mut rudp, &mut io, &mut retry_at, Duration::from_secs(1),
+        ).unwrap();
+        assert!(received);
+        assert_eq!(io.inbox, b"simulated dropped datagram");
+    }
 
     /// Self-signed test identity (DER), same openssl lib as the tunnel.
     fn test_identity() -> (Vec<u8>, Vec<u8>) {
