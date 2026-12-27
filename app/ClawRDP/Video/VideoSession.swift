@@ -24,6 +24,7 @@ final class VideoSession: @unchecked Sendable {
     /// Monotonic counters; the controller turns deltas into per-second rates.
     struct Counters: Equatable {
         var capturedFrames = 0
+        var encodeRequests = 0
         var skippedFrames = 0
         var encodedFrames = 0
         var keyframes = 0
@@ -140,6 +141,11 @@ final class VideoSession: @unchecked Sendable {
 
     func snapshot() -> Counters {
         lock.withLock { counters }
+    }
+
+    /// ScreenCaptureKit callback accounting for the current stream (nil before capture starts).
+    func captureStats() -> ScreenCapture.Stats? {
+        lock.withLock { capture }?.stats
     }
 
     /// Text drawn by the overlay (set by the controller once per second).
@@ -405,7 +411,6 @@ final class VideoSession: @unchecked Sendable {
     }
 
     private func handle(_ buffer: CVPixelBuffer, _ time: CMTime) {
-        guard let encoder else { return }
         let moving = motion.changed(buffer)
         let luma = motion.lastMeanLuma
         lock.withLock {
@@ -413,11 +418,13 @@ final class VideoSession: @unchecked Sendable {
             lastCapturedLuma = luma
             if adaptiveFrameRate, moving { activeMotionFrames += 1 }
         }
+        guard let encoder else { return }
         guard server.canAcceptVideo else {
             lock.withLock { counters.skippedFrames += 1 }
             return
         }
         let (forceKeyframe, text) = lock.withLock { () -> (Bool, String) in
+            counters.encodeRequests += 1
             let force = needKeyframe
             needKeyframe = false
             return (force, overlayText)

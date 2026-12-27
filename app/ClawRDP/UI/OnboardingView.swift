@@ -4,6 +4,7 @@
 
 import AppKit
 import ApplicationServices
+import Combine
 import SwiftUI
 
 struct OnboardingView: View {

@@ -10,19 +10,19 @@
 ![ClawRDP product illustration showing a Windows laptop connected to a headless Mac mini](docs/media/hero.jpg)
 
 <p align="center">
-  <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.1/clawrdp-for-macos-arm64.zip"><strong>Download for Apple silicon ↓</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/tag/v1.0.1">Release notes</a>
+  <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.2/ClawRDP-1.0.2-arm64.zip"><strong>Download for Apple silicon ↓</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/itguyvv/clawrdp-for-macos/releases/tag/v1.0.2">Release notes</a>
   &nbsp; · &nbsp; <a href="#quick-start">Quick start</a>
   &nbsp; · &nbsp; <a href="docs/README.md">Documentation</a>
 </p>
 
 **ClawRDP turns your Mac into an RDP server.** Leave a Mac mini on your desk without a monitor and use its desktop from a Windows laptop, a tablet, another Mac or Linux. ClawRDP runs in the Mac menu bar. Your existing Remote Desktop client connects directly to it over your local network.
 
-**Host** · Apple silicon (M1 or later), macOS 14+ &nbsp; **Release** · 1.0.1 &nbsp; **License** · [Apache 2.0](LICENSE)
+**Host** · Apple silicon (M1 or later), macOS 14+ &nbsp; **Release** · 1.0.2 &nbsp; **License** · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-1. **Install on the Mac.** [Download the arm64 ZIP](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.1/clawrdp-for-macos-arm64.zip), unzip it and move `ClawRDP.app` to Applications. Open the app while signed in to the Mac.
+1. **Install on the Mac.** [Download the arm64 ZIP](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.2/ClawRDP-1.0.2-arm64.zip), unzip it and move `ClawRDP.app` to Applications. Open the app while signed in to the Mac.
 2. **Grant two permissions.** Screen Recording lets the client see the desktop. Accessibility lets it send clicks and keystrokes. If macOS asks, choose **Quit & Reopen**.
 3. **Choose a ClawRDP password.** Keep the generated password or set a dedicated one of at least 12 characters. The setup guide shows your address, username and certificate fingerprint.
 4. **Connect from another device** on the same network. Enter the address and username shown on the Mac, then the ClawRDP password. If the client asks about the certificate, compare its fingerprint with the one on the Mac before accepting.
@@ -43,12 +43,12 @@ xfreerdp3 /v:studio.local /u:alex /dynamic-resolution /gfx:avc420
 ```
 
 <details>
-<summary>Verify the v1.0.1 download</summary>
+<summary>Verify the v1.0.2 download</summary>
 
-Run this in the folder containing the ZIP and compare the result with the [published SHA-256 checksum](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.1/clawrdp-for-macos-arm64.zip.sha256).
+Run this in the folder containing the ZIP and compare the result with the [published SHA-256 checksum](https://github.com/itguyvv/clawrdp-for-macos/releases/download/v1.0.2/ClawRDP-1.0.2-arm64.zip.sha256).
 
 ```sh
-shasum -a 256 clawrdp-for-macos-arm64.zip
+shasum -a 256 ClawRDP-1.0.2-arm64.zip
 ```
 
 </details>
@@ -80,7 +80,7 @@ On clients that send RDP touch events, a quick swipe scrolls the page. Pause bri
 
 ClawRDP selects a video path based on the capabilities the client reports.
 
-- **Hardware H.264 (AVC420).** Automatic mode targets 30 fps for office work and up to 60 fps during motion. The encoder adapts its bitrate to the connection.
+- **Hardware H.264 (AVC420).** H.264 sessions use a fixed capture rate, up to 60 fps, and adapt their bitrate to the connection.
 - **Hybrid tiles.** For clients without AVC420, including some mobile clients, ClawRDP sends changed 64 × 64 tiles. ClearCodec preserves text and flat UI tiles losslessly. RemoteFX Progressive adjusts the quality of complex tiles as congestion changes. The [Rust core](core/clawrdp-core) includes an RLGR1 parity test against FreeRDP reference vectors.
 
 <details>
@@ -92,7 +92,7 @@ Graphics use TCP by default. To try the reliable RDPUDP2 tunnel, run the followi
 launchctl setenv CLAWRDP_RDP_UDP 1
 ```
 
-Graphics fall back to TCP if the tunnel is unavailable. To return to the default, run `launchctl unsetenv CLAWRDP_RDP_UDP` and restart the app.
+The UDP path is experimental. Windows clients can stall on some network paths. To return to the TCP default, run `launchctl unsetenv CLAWRDP_RDP_UDP` and restart the app.
 
 </details>
 

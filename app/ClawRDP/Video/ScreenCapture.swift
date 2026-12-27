@@ -45,6 +45,21 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// Current configuration; `setFrameRate` updates it on `queue` and pushes a new
     /// `SCStreamConfiguration` so capture only produces frames at the active rate.
     private var configuration: Configuration?
+    /// Callback accounting for black-box diagnosis of "picture froze" reports. ScreenCaptureKit
+    /// keeps calling the stream output every frame interval even for a static screen, with
+    /// `.idle` status; only `.complete` buffers are forwarded. If the counters stop moving,
+    /// SCK itself stopped calling us; if idle climbs while complete stays flat, the display is
+    /// simply static (no new content to send). Guarded by `statsLock`.
+    struct Stats: Equatable {
+        var complete = 0
+        var idle = 0
+        var otherStatus = 0
+        var invalid = 0
+        var noStatus = 0
+        var noImage = 0
+    }
+    private let statsLock = NSLock()
+    private var _stats = Stats()
     private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
     private static let log2 = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
 
@@ -105,7 +120,10 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.frameRate))
-        cfg.queueDepth = 2 // cap SCK-side queuing: a deep queue turns into hidden frame latency
+        // ScreenCaptureKit supports 3...8 surfaces. The async H.264 encoder can keep
+        // several IOSurfaces in use, especially at 4K. Give it room without growing
+        // the RDP send queue. Raw frames use the minimum since they aren't held by VT.
+        cfg.queueDepth = config.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? 5 : 3
         cfg.showsCursor = config.showsCursor
         cfg.capturesAudio = false
         return cfg
@@ -123,12 +141,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         guard let display = found else { throw CaptureError.noDisplay }
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter, configuration: Self.streamConfiguration(config), delegate: self)
+        let properties = Self.streamConfiguration(config)
+        let stream = SCStream(filter: filter, configuration: properties, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         self.configuration = config
         try await stream.startCapture()
         self.stream = stream
-        log.info("Capturing display \(display.displayID) → \(config.codedWidth)x\(config.codedHeight)")
+        log.info("Capturing display \(display.displayID) → \(config.codedWidth)x\(config.codedHeight) at \(config.frameRate) fps, queue depth \(properties.queueDepth)")
     }
 
     /// Switches capture between 30 and 60 fps (adaptive frame rate). Runs on the capture queue;
@@ -159,11 +178,34 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
+    var stats: Stats { statsLock.withLock { _stats } }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid, Self.isComplete(sampleBuffer),
-              let pixelBuffer = sampleBuffer.imageBuffer else { return }
+        guard type == .screen else { return }
+        let status = Self.frameStatus(sampleBuffer)
+        let valid = sampleBuffer.isValid
+        let image = valid && status == .complete ? sampleBuffer.imageBuffer : nil
+        statsLock.withLock {
+            if !valid { _stats.invalid += 1; return }
+            switch status {
+            case .none: _stats.noStatus += 1
+            case .some(.complete):
+                if image != nil { _stats.complete += 1 } else { _stats.complete += 1; _stats.noImage += 1 }
+            case .some(.idle): _stats.idle += 1
+            case .some: _stats.otherStatus += 1
+            }
+        }
+        guard let pixelBuffer = image else { return }
         onFrame(pixelBuffer, sampleBuffer.presentationTimeStamp)
+    }
+
+    private static func frameStatus(_ sampleBuffer: CMSampleBuffer) -> SCFrameStatus? {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]],
+              let raw = attachments.first?[.status] as? Int,
+              let status = SCFrameStatus(rawValue: raw) else { return nil }
+        return status
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -173,10 +215,6 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Only `.complete` frames carry new content; `.idle` means nothing changed.
     static func isComplete(_ sampleBuffer: CMSampleBuffer) -> Bool {
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-                as? [[SCStreamFrameInfo: Any]],
-              let raw = attachments.first?[.status] as? Int,
-              let status = SCFrameStatus(rawValue: raw) else { return false }
-        return status == .complete
+        frameStatus(sampleBuffer) == .complete
     }
 }

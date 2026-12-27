@@ -17,12 +17,10 @@
 set -uo pipefail
 APP="${CLAWRDP_APP:-/Applications/ClawRDP.app}"
 EXPECTED_BUNDLE="dev.clawrdp.ClawRDP"
-LOG="$HOME/Library/Application Support/ClawRDP/capture-debug.log"
+SUPPORT="$HOME/Library/Application Support/ClawRDP"
+LOG="$SUPPORT/capture-debug.log"
 CORE_DIR="$(cd "$(dirname "$0")/../core" 2>/dev/null && pwd)"
 cd "$CORE_DIR" || exit 1
-export RUSTUP_HOME="/Users/mini/DevHome/ClawRDP/toolchains/rustup"
-export CARGO_HOME="/Users/mini/DevHome/ClawRDP/toolchains/cargo"
-export PATH="/Users/mini/DevHome/ClawRDP/toolchains/cargo/bin:$PATH"
 
 if [ ! -d "$APP" ]; then
     echo "❌ 找不到应用：$APP"
@@ -70,20 +68,44 @@ fi
 echo "✅ 标识一致：${EXPECTED_BUNDLE}（Info.plist = codesign = designated requirement）"
 
 # ---------- 2. 真实会话：屏幕录制 + 辅助功能 ----------
-CAP=/tmp/verify-perms.log; : > "$CAP"
+PASSWORD=${CLAWRDP_PASSWORD:-}
+if [[ -z "$PASSWORD" && -r "$SUPPORT/secrets/rdp-password.secret" ]]; then
+    PASSWORD=$(<"$SUPPORT/secrets/rdp-password.secret")
+fi
+if [[ -z "$PASSWORD" ]]; then
+    echo "❌ 请通过 CLAWRDP_PASSWORD 提供当前 ClawRDP 密码"
+    exit 1
+fi
+CAP=$(mktemp "${TMPDIR:-/tmp}/clawrdp-verify-perms.XXXXXX") || exit 1
 log stream --style compact --level info --predicate 'process == "ClawRDP"' > "$CAP" 2>&1 &
 LPID=$!
+trap 'kill "$LPID" 2>/dev/null; rm -f "$CAP"' EXIT
 sleep 2
 
-BEFORE=$(wc -l < "$LOG" 2>/dev/null || echo 0)
-PROBE_OUT=$(CLAWRDP_PASSWORD="${CLAWRDP_PASSWORD:-Welcome.z12345}" \
-  ./target/release/examples/probe 127.0.0.1:3389 mini 1280x800 --mobile 4 2>&1 | tail -2)
+BEFORE=0
+[[ -f "$LOG" ]] && BEFORE=$(wc -l < "$LOG")
+PROBE_OUT=$(CLAWRDP_PASSWORD="$PASSWORD" ./target/release/examples/probe \
+  "127.0.0.1:${CLAWRDP_PORT:-3389}" "${CLAWRDP_USERNAME:-$(id -un)}" 1280x800 --mobile 4 2>&1 | tail -2)
+PROBE_STATUS=$?
+unset PASSWORD
 sleep 2
 kill "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
 
 NEW_ENTRIES=""
 [ -f "$LOG" ] && NEW_ENTRIES=$(tail -n +"$((BEFORE + 1))" "$LOG" 2>/dev/null)
 
+# 运行期 TCC 自检（由应用进程自己输出）：这是 TCC 对当前运行二进制的真实裁决，
+# 比系统设置里的开关可靠。必须同时 screenRecording=true 且 accessibility=true。
+if ! grep -q "Permission self-check: screenRecording=true accessibility=true" "$CAP"; then
+    if grep -q "Permission self-check: screenRecording=false" "$CAP"; then
+        echo "❌ 屏幕录制授权对当前二进制无效（运行期自检 screenRecording=false；远程只会看到测试图案）"
+    elif grep -q "Permission self-check: screenRecording=true accessibility=false" "$CAP"; then
+        echo "❌ 辅助功能授权对当前二进制无效（运行期自检 accessibility=false）"
+    else
+        echo "❌ 未拿到运行期权限自检结果（Permission self-check），无法确认权限生效"
+    fi
+    FAIL=1
+fi
 if echo "$NEW_ENTRIES" | grep -q "preflight=false"; then
     echo "❌ 屏幕录制授权失效（远程看到的是测试图案）"
     FAIL=1
@@ -99,7 +121,7 @@ if [ "$FAIL" = 1 ]; then
     echo "   修复：Mac 菜单栏 ClawRDP 图标 → Setup Guide → 对应步骤点按钮 → 系统设置打开 ClawRDP 开关 → 退出并重开"
     exit 1
 fi
-if ! echo "$PROBE_OUT" | grep -q "PASS"; then
+if [[ "$PROBE_STATUS" != 0 ]] || ! echo "$PROBE_OUT" | grep -q "PASS"; then
     echo "❌ 视频管线异常（probe 未通过）"
     echo "$PROBE_OUT" | head -2
     exit 1

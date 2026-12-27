@@ -111,6 +111,8 @@ pub struct EgfxRecorder {
     pub bytes: Arc<AtomicU64>,
     /// EndFrame count (frames fully delivered, whatever the codec).
     pub frames: Arc<AtomicU64>,
+    /// Optional startup delay before the first frame acknowledgement, for the live probe.
+    pub first_ack_delay: Duration,
     /// Size from the last ResetGraphics.
     pub reset_size: Arc<Mutex<Option<(u32, u32)>>>,
     /// Capability sets to advertise instead of IronRDP's default (e.g. with `AVC_DISABLED`,
@@ -185,7 +187,9 @@ impl GraphicsPipelineHandler for RecordingHandler {
     }
 
     fn on_frame_complete(&mut self, _frame_id: u32) {
-        self.0.frames.fetch_add(1, Ordering::AcqRel);
+        if self.0.frames.fetch_add(1, Ordering::AcqRel) == 0 && !self.0.first_ack_delay.is_zero() {
+            std::thread::sleep(self.0.first_ack_delay);
+        }
     }
 }
 

@@ -80,38 +80,33 @@ pub(crate) fn preferred_capabilities() -> Vec<CapabilitySet> {
 }
 
 /// Whether the confirmed capability set lets us send AVC420 (H.264) frames.
-/// Mirrors MS-RDPEGFX 2.2.3: V8 has no AVC, V8.1 needs `AVC420_ENABLED`, V10.x unless
-/// `AVC_DISABLED`. A V10.x set with **no flags at all** is treated as "not AVC": H.264 is a
-/// negotiated feature and a client that advertises neither `SMALL_CACHE` nor any AVC bit has
-/// not asked for it — sending AVC420 frames to such clients leaves them with a black surface
-/// (observed with a client that confirmed `V10_7 { flags: 0x0 }`). Those clients fall back to
-/// the raw ClearCodec + RemoteFX Progressive path, which every EGFX client can decode.
+/// Mirrors MS-RDPEGFX 2.2.3: V8 has no AVC, V8.1 needs `AVC420_ENABLED`, and V10.x supports
+/// AVC420 unless `AVC_DISABLED` is set. `flags == 0` on V10.x therefore means "AVC not
+/// disabled" (this is what Windows mstsc advertises; it decodes hardware H.264), not "no
+/// codecs". Clients without an H.264 decoder (Windows App on Android/iOS) set `AVC_DISABLED`
+/// and keep getting the raw ClearCodec + RemoteFX Progressive path.
+///
+/// `CLAWRDP_DISABLE_AVC=1` forces the raw path for every client: a runtime kill switch so a
+/// bad H.264 session can be rolled back with `launchctl setenv` + restart, no rebuild.
 pub(crate) fn avc420_allowed(caps: &CapabilitySet) -> bool {
-    // `CLAWRDP_FORCE_AVC=1`: treat an empty V10.x flag set as "AVC not disabled" —
-    // the spec reading (AVC_DISABLED is a flag bit; its absence means enabled). The
-    // empty-flags → raw fallback above was added when one mstsc build showed a black
-    // surface with AVC420; if that was really an encoder-side bug (since fixed), this
-    // switch lets such clients get the hardware H.264 path. Off by default.
-    let force = std::env::var("CLAWRDP_FORCE_AVC").as_deref() == Ok("1");
+    if std::env::var("CLAWRDP_DISABLE_AVC").as_deref() == Ok("1") {
+        return false;
+    }
     match caps {
         CapabilitySet::V8 { .. } => false,
         CapabilitySet::V8_1 { flags } => flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
         CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
-            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+            !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
         }
         CapabilitySet::V10_1 => true,
-        CapabilitySet::V10_3 { flags } => {
-            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV103Flags::AVC_DISABLED)
-        }
+        CapabilitySet::V10_3 { flags } => !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
         CapabilitySet::V10_4 { flags }
         | CapabilitySet::V10_5 { flags }
         | CapabilitySet::V10_6 { flags }
         | CapabilitySet::V10_6Err { flags } => {
-            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
+            !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
         }
-        CapabilitySet::V10_7 { flags } => {
-            (force || !flags.is_empty()) && !flags.contains(CapabilitiesV107Flags::AVC_DISABLED)
-        }
+        CapabilitySet::V10_7 { flags } => !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
     }
 }
 
@@ -199,18 +194,17 @@ mod tests {
     }
 
     #[test]
-    fn client_without_flags_gets_raw_path() {
-        // A client that confirmed V10_7 with no flags at all advertised neither H.264 nor
-        // anything else; sending AVC420 frames to it produced a black surface. It must get
-        // the raw ClearCodec + Progressive path instead.
+    fn empty_v10_flags_mean_avc_not_disabled() {
+        // Windows mstsc confirms V10_7 with flags == 0: per MS-RDPEGFX that means AVC_DISABLED
+        // is not set, so it gets the hardware H.264 path (V10.x AVC420 is implied).
         let negotiated = CapabilitySet::V10_7 {
             flags: CapabilitiesV107Flags::empty(),
         };
-        assert!(!avc420_allowed(&negotiated));
+        assert!(avc420_allowed(&negotiated));
         let negotiated = CapabilitySet::V10 {
             flags: CapabilitiesV10Flags::empty(),
         };
-        assert!(!avc420_allowed(&negotiated));
+        assert!(avc420_allowed(&negotiated));
     }
 
     #[test]

@@ -8,6 +8,7 @@ import ApplicationServices
 import Combine
 import Foundation
 import os
+import Security
 import SystemConfiguration
 
 /// A Bool readable from any thread (the overlay toggle is read on the capture queue).
@@ -289,15 +290,50 @@ final class ServerController: ObservableObject {
 
     // MARK: - Input and cursor
 
+    /// The running binary's cdhash (lowercase hex) so logs prove which exact build TCC
+    /// evaluated. TCC grants are anchored to bundle ID + signing certificate, not to the
+    /// cdhash, so a rebuild keeps the grant — but only if the certificate did not change.
+    private static func currentCDHash() -> String {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return "unknown" }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
+            return "unknown"
+        }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let unique = dict[kSecCodeInfoUnique as String] as? Data else {
+            return "unknown"
+        }
+        return unique.map { String(format: "%02x", $0) }.joined()
+    }
+
     private func startInput() {
+        input.resetDiagnostics()
+        // The authoritative runtime permission check (what TCC actually grants THIS
+        // process). The System Settings switch can show ClawRDP as allowed while a
+        // rebuilt / re-signed / differently-bundled copy is still denied; this line is
+        // what `scripts/verify-permissions.sh` asserts after every deploy.
         // Shows the system prompt the first time; input is ignored until granted.
         // "AXTrustedCheckOptionPrompt" is the value of kAXTrustedCheckOptionPrompt (a C global).
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(options) {
+        let screen = CGPreflightScreenCaptureAccess()
+        let ax = AXIsProcessTrustedWithOptions(options)
+        let bundle = Bundle.main.bundleIdentifier ?? "unknown"
+        let selfCheck = "Permission self-check: screenRecording=\(screen) accessibility=\(ax)"
+            + " bundle=\(bundle) cdhash=\(Self.currentCDHash())"
+        log.notice("\(selfCheck, privacy: .public)")
+        ScreenCapture.debugLog(selfCheck)
+        if ax {
             log.notice("Accessibility granted; input pipeline active")
         } else {
             lastNotice = "Grant Accessibility to ClawRDP in System Settings to enable keyboard and mouse"
             log.notice("Accessibility not granted; input is ignored")
+        }
+        if !screen {
+            lastNotice = "Grant Screen Recording to ClawRDP in System Settings, then reconnect"
+            log.notice("Screen Recording not granted for this binary; client sees the test pattern")
         }
         guard let server, cursor == nil else { return }
         let input = self.input
@@ -496,26 +532,20 @@ extension ServerController {
             if overloaded {
                 slowAckSeconds += 1
                 fastAckSeconds = 0
-                if slowAckSeconds == 3 { video.setRawFrameRate(15) }
+                if slowAckSeconds == 3 { _ = video.setRawFrameRate(15) }
             } else if rttMs > 0.1 {
                 slowAckSeconds = 0
                 fastAckSeconds += 1
-                if fastAckSeconds == 5, video.activeRawFrameRate == 15 { video.setRawFrameRate(30) }
+                if fastAckSeconds == 5, video.activeRawFrameRate == 15 { _ = video.setRawFrameRate(30) }
             }
         }
-        if quietStatsSeconds > 0 {
-            if quietStatsSeconds == 1 || quietStatsSeconds.isMultiple(of: 5) {
-                if quietStatsSeconds >= 5 {
-                    log.notice("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s) luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
-                } else {
-                    log.info("Video stats (no encoded frames for \(self.quietStatsSeconds, privacy: .public) s) luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
-                }
-            }
-        } else if quietStatsSeconds.isMultiple(of: 5) {
-            // notice level: persisted in the unified log, so a real client session can be
-            // diagnosed afterwards with `log show` (info level is not retained).
-            log.notice("Video stats luma \(lumaInt, privacy: .public): \(text, privacy: .public)")
-        }
+        guard quietStatsSeconds <= 1 || quietStatsSeconds.isMultiple(of: 5) else { return }
+        let capture = video.captureStats().map {
+            "complete=\($0.complete) idle=\($0.idle) other=\($0.otherStatus)"
+                + " invalid=\($0.invalid) noStatus=\($0.noStatus) noImage=\($0.noImage)"
+        } ?? "stream unavailable"
+        let pipeline = "handled=\(now.capturedFrames) encodeRequests=\(now.encodeRequests) encoded=\(now.encodedFrames)"
+        log.notice("Video stats quiet=\(self.quietStatsSeconds, privacy: .public)s luma=\(lumaInt, privacy: .public): \(text, privacy: .public) · capture totals \(capture, privacy: .public) · \(pipeline, privacy: .public)")
     }
 }
 

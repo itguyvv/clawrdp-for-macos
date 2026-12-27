@@ -4,9 +4,23 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [1.0.2] — 2026-12-27
+
+### Fixed
+
+- Keep the 4K desktop refreshing after the first few frames. ScreenCaptureKit
+  now uses five surfaces for H.264 capture and three for raw capture.
+- Honor H.264 on EGFX V10 clients that leave `AVC_DISABLED` clear. Mobile
+  clients that set the flag continue to use ClearCodec and RemoteFX Progressive.
+- Restore system audio capture using a 2×2, 1 fps ScreenCaptureKit stream that
+  discards its video frames on a separate queue. macOS rejects a 0×0 stream.
+
 ### Added
+
 - A ClawRDP app icon for Finder and the setup guide, plus a monochrome menu bar
   icon when the server is ready for a connection.
+- Session diagnostics report capture, encoding and input activity without logging
+  key codes or typed characters.
 
 ## [1.0.1] — 2026-12-27
 

@@ -17,6 +17,9 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     }
 
     private let queue = DispatchQueue(label: "dev.clawrdp.audio", qos: .userInteractive)
+    /// The 2x2 dummy video frames of the audio stream are discarded here; kept off `queue`
+    /// so video delivery can never delay audio PCM.
+    private let discardQueue = DispatchQueue(label: "dev.clawrdp.audio.video-discard", qos: .utility)
     private let onPCM: @Sendable (Data) -> Void
     private let onStop: @Sendable (Error) -> Void
     private let sampleRate: Int
@@ -48,18 +51,21 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         config.excludesCurrentProcessAudio = true
         config.sampleRate = sampleRate
         config.channelCount = channels
-        // TRULY audio-only: a 0x0 output means ScreenCaptureKit produces no video
-        // frames at all (there is no public capturesVideo switch). The previous
-        // 2x2 @ 1 fps setting still ran a second display capture in replayd — one
-        // frame per second with no screen output registered, hence "stream output
-        // NOT found. Dropping frame" once per second — which competed with the
-        // video stream and starved it to 0 fps. Every mstsc session (audio
-        // negotiated) froze after a few seconds while audio-less probes never did.
-        config.width = 0
-        config.height = 0
+        // ScreenCaptureKit has no public audio-only switch (`capturesVideo` does not
+        // exist) and a 0x0 configuration is rejected as an invalid parameter
+        // ("serializeStreamProperties: invalid width 0 and height 0" on macOS 26.5).
+        // The smallest valid video pipeline is 2x2 at 1 fps. It MUST also have a
+        // .screen output attached: without one, replayd logs "stream output NOT
+        // found. Dropping frame" for every frame and the second display capture
+        // competes with the session's video stream. The .screen output below throws
+        // its frames away on its own queue, so video can never delay audio.
+        config.width = 2
+        config.height = 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
         let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
                               configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: discardQueue)
         let cancelled: Bool = lock.withLock {
             if stopped { return true }
             self.stream = stream

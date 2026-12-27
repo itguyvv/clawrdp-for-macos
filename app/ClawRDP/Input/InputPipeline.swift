@@ -3,12 +3,17 @@
 
 import ApplicationServices
 import Foundation
+import os
 
 final class InputPipeline: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.clawrdp.input", qos: .userInteractive)
     private let injector: InputInjector
     private var trusted = false
     private var lastTrustCheck = 0.0
+    private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "input")
+    private var eventsReceived = 0
+    private var lastInputLog = 0.0
+    private var lastTrustLogged = false
 
     /// Called after each mouse-position-affecting input with the cursor position in
     /// session pixels. The server turns this into a ~10-byte RDP pointer-position PDU
@@ -19,6 +24,15 @@ final class InputPipeline: @unchecked Sendable {
     /// Called for every user input event. Input activity predicts an on-screen change,
     /// so the video session boosts to its max frame rate BEFORE the change is captured.
     var inputActivityHandler: (() -> Void)?
+
+    /// Diagnostic only: log the first input events of each session.
+    func resetDiagnostics() {
+        queue.async { [self] in
+            eventsReceived = 0
+            lastInputLog = 0
+            lastTrustLogged = false
+        }
+    }
 
     private var lastPublishedPosition: (x: Int, y: Int)?
 
@@ -37,6 +51,10 @@ final class InputPipeline: @unchecked Sendable {
             if !trusted, now - lastTrustCheck > 2 {
                 trusted = AXIsProcessTrusted()
                 lastTrustCheck = now
+                if !trusted, !lastTrustLogged {
+                    lastTrustLogged = true
+                    log.notice("Input received but Accessibility is not trusted; events are dropped")
+                }
             }
             if trusted {
                 inputActivityHandler?()
@@ -48,6 +66,29 @@ final class InputPipeline: @unchecked Sendable {
                         injector.tick()
                     }
                 }
+            }
+            // Diagnostic (first few events, then at most once a second): did client input reach
+            // the app, was it trusted, and where did the real cursor end up? A remote mouse that
+            // "does nothing" is either no event here, an untrusted event, or a mis-mapped point.
+            eventsReceived += 1
+            if eventsReceived <= 5 || now - lastInputLog >= 1.0 {
+                lastInputLog = now
+                let location = CGEvent(source: nil)?.location ?? .zero
+                let mapper = injector.mapper
+                let kind: String = switch input {
+                case .key, .unicode: "keyboard"
+                case .sync: "keyboard sync"
+                case .move, .relativeMove: "pointer move"
+                case .button: "pointer button"
+                case .wheel: "scroll"
+                case .touch: "touch"
+                }
+                let line = "Input #\(eventsReceived) \(kind)"
+                    + " trusted=\(trusted) cursor=(\(Int(location.x)),\(Int(location.y)))"
+                    + " session=\(Int(mapper.sessionWidth))x\(Int(mapper.sessionHeight))"
+                    + " bounds=(\(Int(mapper.displayBounds.minX)),\(Int(mapper.displayBounds.minY))"
+                    + " \(Int(mapper.displayBounds.width))x\(Int(mapper.displayBounds.height)))"
+                log.notice("\(line, privacy: .public)")
             }
         }
     }
@@ -97,6 +138,10 @@ final class InputPipeline: @unchecked Sendable {
         queue.async { [self] in
             injector.mapper = CoordinateMapper(sessionWidth: Double(width), sessionHeight: Double(height),
                                                displayBounds: bounds)
+            let line = "Input mapping session=\(width)x\(height)"
+                + " displayBounds=(\(Int(bounds.minX)),\(Int(bounds.minY))"
+                + " \(Int(bounds.width))x\(Int(bounds.height)))"
+            log.notice("\(line, privacy: .public)")
         }
     }
 

@@ -5,6 +5,8 @@
 //!        `CLAWRDP_PASSWORD=… cargo run --example probe -- <host:port> <user> WxH --egfx SECONDS`
 //! The second form joins the Graphics Pipeline and prints H.264 frames/s and kbit/s once per
 //! second (the live ScreenCaptureKit → VideoToolbox → EGFX path), plus totals.
+//! Set `CLAWRDP_PROBE_MSTSC=1` with `--egfx` or `--egfx-audio` to advertise the
+//! observed mstsc EGFX capabilities and delay the first frame acknowledgement by 100 ms.
 //!        `… probe <host:port> <user> WxH --egfx-audio SECONDS`
 //! Same as `--egfx`, with audio playback enabled too; prints audio kbit/s, peak PCM and EGFX
 //! frames per second (used to verify audio while the virtual display is created).
@@ -117,6 +119,21 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn desktop_probe_recorder() -> client::EgfxRecorder {
+    use ironrdp_egfx::pdu::{CapabilitiesV10Flags, CapabilitySet};
+    if std::env::var("CLAWRDP_PROBE_MSTSC").as_deref() == Ok("1") {
+        client::EgfxRecorder {
+            advertise: Some(vec![CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::empty(),
+            }]),
+            first_ack_delay: Duration::from_millis(100),
+            ..Default::default()
+        }
+    } else {
+        client::EgfxRecorder::default()
+    }
+}
+
 /// Joins EGFX and reports per-second H.264 frame count and bit rate for `seconds`.
 async fn measure_egfx(
     addr: std::net::SocketAddr,
@@ -126,7 +143,7 @@ async fn measure_egfx(
     height: u16,
     seconds: u64,
 ) -> anyhow::Result<()> {
-    let recorder = client::EgfxRecorder::default();
+    let recorder = desktop_probe_recorder();
     let (result, mut session, _) =
         client::connect(addr, user, password, width, height, Some(&recorder)).await?;
     println!("connected with EGFX; measuring {seconds} s");
@@ -240,7 +257,11 @@ async fn input_demo(
         })
     };
     let config = client::client_config_with(user, password, width, height, true);
-    let (result, mut session, _) = client::connect_with(addr, config, None).await?;
+    // CLAWRDP_INPUT_EGFX=1 joins EGFX like a desktop client (H.264 / AVC420), which is
+    // what makes the server create and show the per-client virtual display.
+    let recorder = (std::env::var("CLAWRDP_INPUT_EGFX").as_deref() == Ok("1"))
+        .then(client::EgfxRecorder::default);
+    let (result, mut session, _) = client::connect_with(addr, config, recorder.as_ref()).await?;
     let mut stage = client::active_stage(result);
     let mut image = ironrdp_session::image::DecodedImage::new(
         ironrdp_graphics::image_processing::PixelFormat::RgbA32,
@@ -412,7 +433,7 @@ async fn egfx_audio_demo(
 ) -> anyhow::Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    let recorder = client::EgfxRecorder::default();
+    let recorder = desktop_probe_recorder();
     let (bytes, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let probe = AudioProbe {
         bytes: Arc::clone(&bytes),
