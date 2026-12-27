@@ -83,6 +83,9 @@ final class H264Encoder: @unchecked Sendable {
             (kVTCompressionPropertyKey_AverageBitRate, settings.averageBitRate),
             // Cap bursts at 1.5× the average over one second (bytes per second, seconds).
             (kVTCompressionPropertyKey_DataRateLimits, [settings.averageBitRate * 3 / 16, 1] as CFArray),
+            // Bound encoder-internal buffering: without this, VideoToolbox may hold
+            // several frames before emitting output, adding hidden end-to-end latency.
+            (kVTCompressionPropertyKey_MaxFrameDelayCount, 1 as CFTypeRef),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true),
             (kVTCompressionPropertyKey_MaximizePowerEfficiency, false)
         ]

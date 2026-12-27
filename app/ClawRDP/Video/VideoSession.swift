@@ -246,7 +246,7 @@ final class VideoSession: @unchecked Sendable {
         coreBytesAtStart = server.videoStats.bytes_sent
         log.info("Raw video \(self.contentWidth)x\(self.contentHeight)@\(self.frameRate) (client has no H.264)")
         let timer = DispatchSource.makeTimerSource(queue: rawQueue)
-        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+        timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25))
         timer.setEventHandler { [weak self] in self?.drainRaw() }
         timer.resume()
         rawTimer = timer

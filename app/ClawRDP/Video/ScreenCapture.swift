@@ -105,7 +105,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.frameRate))
-        cfg.queueDepth = 4
+        cfg.queueDepth = 2 // cap SCK-side queuing: a deep queue turns into hidden frame latency
         cfg.showsCursor = config.showsCursor
         cfg.capturesAudio = false
         return cfg
