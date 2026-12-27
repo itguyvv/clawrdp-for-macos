@@ -32,6 +32,14 @@ struct CoordinateMapper: Equatable {
             y: displayBounds.minY + min(max(y, 0), displayBounds.height - 1))
     }
 
+    /// Global point → session pixels (inverse of `displayPoint`, for pointer echo).
+    func sessionPoint(display: CGPoint) -> CGPoint {
+        let (offsetX, offsetY) = offset
+        return CGPoint(
+            x: (display.x - displayBounds.minX) * scale + offsetX,
+            y: (display.y - displayBounds.minY) * scale + offsetY)
+    }
+
     /// Clamps any global point onto the display (for relative motion).
     func clamp(_ point: CGPoint) -> CGPoint {
         CGPoint(x: min(max(point.x, displayBounds.minX), displayBounds.maxX - 1),

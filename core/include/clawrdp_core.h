@@ -476,6 +476,15 @@ bool ct_server_set_pointer(const CtServer *server,
                            uint16_t hot_y);
 
 /**
+ * Publishes the cursor position for the active session (`x`, `y` in session pixels).
+ * The client moves its local pointer immediately instead of waiting for a video frame.
+ *
+ * # Safety
+ * `server` must be a live pointer from `ct_server_start`.
+ */
+bool ct_server_set_pointer_position(const CtServer *server, uint16_t x, uint16_t y);
+
+/**
  * Ends the current client session (the server keeps listening). Returns false if no client
  * was in session.
  *
