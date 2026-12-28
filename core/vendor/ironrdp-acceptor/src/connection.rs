@@ -31,6 +31,8 @@ pub struct Acceptor {
     user_channel_id: u16,
     message_channel_id: Option<u16>,
     reliable_udp: bool,
+    multitransport_request_id: Option<u32>,
+    multitransport_response: Option<rdp::multitransport::MultitransportResponsePdu>,
     desktop_size: DesktopSize,
     keyboard_layout: u32,
     server_capabilities: Vec<CapabilitySet>,
@@ -88,8 +90,8 @@ pub struct AcceptorResult {
     /// per section 2.2.14, multitransport bootstrap, heartbeat) are sent on this
     /// channel. `None` when the client did not request it.
     pub message_channel_id: Option<u16>,
-    /// Both endpoints advertised reliable UDP and Soft-Sync in GCC.
-    pub reliable_udp: bool,
+    /// A reply that arrived while the connection was still being finalized.
+    pub multitransport_response: Option<rdp::multitransport::MultitransportResponsePdu>,
     pub reactivation: bool,
     /// Keyboard layout identifier (KLID) announced by the client in its GCC
     /// Client Core Data (section 2.2.1.3.2, `keyboardLayout`).
@@ -124,6 +126,8 @@ impl Acceptor {
             io_channel_id: IO_CHANNEL_ID,
             message_channel_id: None,
             reliable_udp: false,
+            multitransport_request_id: None,
+            multitransport_response: None,
             desktop_size,
             keyboard_layout: 0,
             server_capabilities: capabilities,
@@ -172,6 +176,39 @@ impl Acceptor {
         self.reliable_udp = true;
     }
 
+    /// Message and user channel IDs for a request between licensing and Demand Active.
+    pub fn multitransport_channels(&self) -> Option<(u16, u16)> {
+        if self.reliable_udp
+            && !self.reactivation
+            && matches!(self.state, AcceptorState::CapabilitiesSendServer { .. })
+        {
+            Some((self.message_channel_id?, self.user_channel_id))
+        } else {
+            None
+        }
+    }
+
+    pub fn expect_multitransport_response(&mut self, request_id: u32) {
+        self.multitransport_request_id = Some(request_id);
+    }
+
+    fn process_multitransport_response(&mut self, input: &[u8]) -> bool {
+        let Some(request_id) = self.multitransport_request_id else { return false };
+        let Ok(X224(mcs::McsMessage::SendDataRequest(data))) = decode::<X224<mcs::McsMessage<'_>>>(input) else {
+            return false;
+        };
+        if Some(data.channel_id) != self.message_channel_id {
+            return false;
+        }
+        let Ok(response) = decode::<rdp::multitransport::MultitransportResponsePdu>(&data.user_data) else {
+            return false;
+        };
+        if response.request_id == request_id && self.multitransport_response.is_none() {
+            self.multitransport_response = Some(response);
+        }
+        true
+    }
+
     pub fn new_deactivation_reactivation(
         mut consumed: Acceptor,
         static_channels: StaticChannelSet,
@@ -201,6 +238,8 @@ impl Acceptor {
             io_channel_id: consumed.io_channel_id,
             message_channel_id: consumed.message_channel_id,
             reliable_udp: consumed.reliable_udp,
+            multitransport_request_id: None,
+            multitransport_response: None,
             desktop_size,
             keyboard_layout: consumed.keyboard_layout,
             server_capabilities: consumed.server_capabilities,
@@ -263,7 +302,7 @@ impl Acceptor {
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
                 message_channel_id: self.message_channel_id,
-                reliable_udp: self.reliable_udp,
+                multitransport_response: self.multitransport_response.take(),
                 keyboard_layout: self.keyboard_layout,
                 reactivation: self.reactivation,
                 credentials: self.received_credentials.take(),
@@ -403,6 +442,9 @@ impl Sequence for Acceptor {
     }
 
     fn step(&mut self, input: &[u8], output: &mut WriteBuf) -> ConnectorResult<Written> {
+        if self.process_multitransport_response(input) {
+            return Ok(Written::Nothing);
+        }
         let prev_state = mem::take(&mut self.state);
 
         let (written, next_state) = match prev_state {
@@ -977,5 +1019,38 @@ fn clamp_session_size(size: DesktopSize) -> DesktopSize {
     DesktopSize {
         width: u16::try_from(nw).unwrap_or(size.width),
         height: u16::try_from(nh).unwrap_or(size.height),
+    }
+}
+
+#[cfg(test)]
+mod multitransport_tests {
+    use super::*;
+    use rdp::multitransport::MultitransportResponsePdu;
+
+    #[test]
+    fn multitransport_response_does_not_advance_capability_exchange() {
+        let mut acceptor = Acceptor::new(
+            SecurityProtocol::HYBRID,
+            DesktopSize { width: 1920, height: 1080 },
+            Vec::new(),
+            None,
+        );
+        acceptor.message_channel_id = Some(1006);
+        acceptor.state = AcceptorState::CapabilitiesWaitConfirm { channels: Vec::new() };
+        acceptor.expect_multitransport_response(7);
+
+        for request_id in [3, 7] {
+            let response = MultitransportResponsePdu::success(request_id);
+            let packet = ironrdp_core::encode_vec(&X224(mcs::SendDataRequest {
+                initiator_id: 1002,
+                channel_id: 1006,
+                user_data: ironrdp_core::encode_vec(&response).unwrap().into(),
+            })).unwrap();
+            let mut output = WriteBuf::new();
+            assert!(matches!(acceptor.step(&packet, &mut output).unwrap(), Written::Nothing));
+            assert!(matches!(acceptor.state, AcceptorState::CapabilitiesWaitConfirm { .. }));
+            assert_eq!(acceptor.multitransport_response.as_ref().map(|response| response.request_id),
+                (request_id == 7).then_some(7));
+        }
     }
 }

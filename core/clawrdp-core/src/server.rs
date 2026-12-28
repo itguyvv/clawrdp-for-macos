@@ -401,7 +401,7 @@ async fn handle_connection(
     let result = tokio::select! {
         biased;
         _ = cancel_rx.wait_for(|cancelled| *cancelled) => None,
-        result = server.run_connection(stream) => Some(result),
+        result = server.run_tcp_connection(stream) => Some(result),
     };
 
     let authenticated = guard.shared.is_authenticated(conn_id);

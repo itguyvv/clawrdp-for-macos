@@ -1,4 +1,4 @@
-//! Reliable UDP tunnel for RDP multitransport — [MS-RDPEMT] over [MS-RDPEUDP2].
+//! Reliable RDP multitransport (MS-RDPEMT) over MS-RDPEUDP or MS-RDPEUDP2.
 //!
 //! This is the UDPFECR ("reliable") transport mstsc requests, and its wire flow is
 //! fundamentally different from what one might assume from the DTLS-based lossy
@@ -6,12 +6,10 @@
 //! (`knowledge/reference/freerdp_rdpemt.c`, `freerdp_rdpudp.c`) after the
 //! 2026-12-27 white-screen incident (see knowledge/08-udp-incident-postmortem.md):
 //!
-//! 1. The client dials our UDP port and sends a **plaintext RDPUDP2 SYN** whose
-//!    correlation id is `cookieHash = SHA-256(securityCookie)` of the Multitransport
-//!    Request we sent on TCP. No DTLS anywhere in this transport.
-//! 2. We validate the hash and answer the SYNACK (raw UDP).
-//! 3. **TLS** (stream TLS with the main connection's certificate, memory BIOs) runs
-//!    on top of the RDPUDP2 reliable channel.
+//! 1. The client sends a plaintext SYN. Version 3 binds it to the TCP offer
+//!    by cookie hash. Version 2 checks the TCP peer IP and binds inside TLS.
+//! 2. We answer with SYN+ACK using the selected version and negotiated MTU.
+//! 3. Stream TLS with the main connection's certificate runs over reliable UDP.
 //! 4. Inside TLS: RDPTUNNEL framing. The client sends RDP_TUNNEL_CREATEREQUEST
 //!    (requestId + reserved + securityCookie); we validate both against the TCP-side
 //!    request and answer RDP_TUNNEL_CREATERESPONSE (hrResponse = S_OK).
@@ -23,7 +21,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,20 +29,21 @@ use std::time::{Duration, Instant};
 use openssl::pkey::PKey;
 use openssl::ssl::{Ssl, SslContext, SslMethod, SslStream, SslVersion};
 use openssl::x509::X509;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
-use crate::rdpudp2::{build_syn_ack, consts, is_syn, parse_syn, RdpUdp2Server};
+use crate::rdpudp::ReliableUdp;
+use crate::rdpudp2::{build_syn_ack, consts, parse_syn, FeedOutcome, RdpUdp2Server};
 
 // ---------------------------------------------------------------------------
 // Tunnel identity: the requestId + securityCookie of the last Multitransport
-// Request we sent on TCP (server.rs). The tunnel accepts only a SYN whose
-// cookieHash matches, and only a TunnelCreateRequest echoing both.
+// Request we sent on TCP (server.rs). TunnelCreateRequest must echo both.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct ExpectedTunnel {
     request_id: u32,
     cookie: [u8; 16],
+    peer_ip: Option<IpAddr>,
     tunnel: Arc<Tunnel>,
 }
 
@@ -140,14 +139,15 @@ pub(crate) fn listener_ready() -> bool {
     LISTENING.load(Ordering::Acquire)
 }
 
-/// Publish the offer for the active TCP session. Replacing it cancels the old tunnel and queues.
-pub(crate) fn expect_tunnel(request_id: u32, cookie: [u8; 16]) -> Arc<Tunnel> {
-    let tunnel = Arc::new(Tunnel::default());
+/// Reserve the listener for one session without displacing an existing tunnel.
+pub(crate) fn expect_tunnel(request_id: u32, cookie: [u8; 16], peer_ip: Option<IpAddr>) -> Option<Arc<Tunnel>> {
     let mut expected = EXPECTED_TUNNEL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(previous) = expected.replace(ExpectedTunnel { request_id, cookie, tunnel: Arc::clone(&tunnel) }) {
-        previous.tunnel.close();
+    if expected.as_ref().is_some_and(|current| current.tunnel.state() != TunnelState::Closed) {
+        return None;
     }
-    tunnel
+    let tunnel = Arc::new(Tunnel::default());
+    *expected = Some(ExpectedTunnel { request_id, cookie, peer_ip, tunnel: Arc::clone(&tunnel) });
+    Some(tunnel)
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +184,7 @@ impl TunnelServer {
             .spawn(move || accept_loop(socket, ctx))
             .map_err(|e| format!("spawn: {e}"))?;
         LISTENING.store(true, Ordering::Release);
-        info!(port, "UDP tunnel listener started (MS-RDPEMT: RDPUDP2 + TLS)");
+        info!(port, "UDP tunnel listener started (MS-RDPEMT over reliable UDP)");
         Ok(())
     }
 }
@@ -199,8 +199,7 @@ fn accept_loop(socket: UdpSocket, ctx: SslContext) {
     }
 }
 
-/// Waits for a SYN whose cookieHash matches the expected tunnel, answers the
-/// SYNACK and drives the tunnel to completion. Blocks until the tunnel ends.
+/// Waits for the reserved offer's SYN and drives the tunnel to completion.
 fn run_tunnel(socket: &UdpSocket, ctx: &SslContext) -> Result<(), String> {
     let expected = loop {
         let candidate = EXPECTED_TUNNEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -222,8 +221,12 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
 
     // -- Phase 1: wait for the client's plaintext SYN and validate it.
     let started = Instant::now();
-    let (peer, syn_bytes, syn) = loop {
+    let mut received = 0u32;
+    let mut rejected_syn = 0u32;
+    let mut rejected_binding = 0u32;
+    let (peer, syn) = loop {
         if expected.tunnel.state() == TunnelState::Closed || started.elapsed() > Duration::from_secs(20) {
+            info!(request_id = expected.request_id, received, rejected_syn, rejected_binding, "UDP bootstrap stopped before SYN acceptance");
             return Err("UDP SYN wait canceled or timed out".into());
         }
         let mut buf = [0u8; 2048];
@@ -236,39 +239,55 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
             Err(e) => return Err(format!("recv: {e}")),
         };
         let datagram = &buf[..n];
-        if !is_syn(datagram) {
-            debug!(n, "ignoring non-SYN datagram while waiting for SYN");
-            continue;
+        received = received.saturating_add(1);
+        if received == 1 {
+            info!(%peer, bytes = n, request_id = expected.request_id, "UDP bootstrap received first datagram");
         }
-        let Some(syn) = parse_syn(datagram) else {
-            debug!(n, "rejecting malformed/non-v3 SYN");
-            continue;
-        };
-        match syn.cookie_hash {
-            Some(h) if h == expected_hash => break (peer, datagram.to_vec(), syn),
-            _ => {
-                warn!(n, "SYN cookieHash mismatch — ignoring");
+        let syn = match parse_syn(datagram) {
+            Ok(syn) => syn,
+            Err(reason) => {
+                rejected_syn = rejected_syn.saturating_add(1);
+                if rejected_syn == 1 {
+                    info!(%peer, bytes = n, ?reason, request_id = expected.request_id, "UDP bootstrap rejected SYN headers");
+                }
                 continue;
             }
+        };
+        let matches = match syn.version {
+            consts::PROTOCOL_VERSION_2 => expected.peer_ip == Some(peer.ip().to_canonical()),
+            _ => syn.cookie_hash == Some(expected_hash),
+        };
+        if matches {
+            break (peer, syn);
+        }
+        rejected_binding = rejected_binding.saturating_add(1);
+        if rejected_binding == 1 {
+            info!(%peer, version = syn.version, request_id = expected.request_id, "UDP bootstrap SYN did not match the TCP offer");
         }
     };
-    info!(%peer, mtu = syn.mtu, "UDP tunnel: SYN accepted (cookieHash verified)");
+    info!(%peer, mtu = syn.mtu, version = syn.version, request_id = expected.request_id, "UDP bootstrap accepted SYN");
 
-    // -- Phase 2: SYNACK (raw UDP, per the reference `build_syn_ack`).
-    let (synack, mtu) = build_syn_ack(
-        &syn_bytes,
-        consts::INITIAL_SEQUENCE as u32,
-        consts::RECEIVE_WINDOW,
-    )
-    .ok_or("SYN not buildable")?;
+    let initial_sequence = if syn.version == consts::PROTOCOL_VERSION_2 {
+        let mut sequence = [0; 4];
+        openssl::rand::rand_bytes(&mut sequence).map_err(|error| format!("UDP initial sequence: {error}"))?;
+        u32::from_be_bytes(sequence)
+    } else {
+        u32::from(consts::INITIAL_SEQUENCE)
+    };
+    let synack = build_syn_ack(&syn, initial_sequence, consts::RECEIVE_WINDOW);
     socket.send_to(&synack, peer).map_err(|e| format!("send SYNACK: {e}"))?;
+    info!(%peer, version = syn.version, request_id = expected.request_id, "UDP bootstrap sent SYNACK");
 
-    let mut rudp = RdpUdp2Server::accepted(mtu, syn.peer_window.clamp(1, consts::RECEIVE_WINDOW));
+    let mut rudp = if syn.version == consts::PROTOCOL_VERSION_2 {
+        Transport::V2(ReliableUdp::accepted(syn.initial_sequence, initial_sequence, syn.peer_window, synack))
+    } else {
+        Transport::V3(RdpUdp2Server::accepted(syn.mtu, syn.peer_window.clamp(1, consts::RECEIVE_WINDOW)))
+    };
     let handshake_started = Instant::now();
     let mut next_retransmit = handshake_started + RETRANSMIT_INTERVAL;
 
     // -- Phase 3: TLS over the reliable channel (stream TLS, memory-BIO bridging).
-    let io = TunnelIo::new(mtu);
+    let io = TunnelIo::new(syn.mtu, rudp.data_overhead());
     let ssl = Ssl::new(ctx).map_err(|e| format!("SSL_new: {e}"))?;
     let mut tls = SslStream::new(ssl, io).map_err(|e| format!("SslStream: {e}"))?;
 
@@ -301,8 +320,10 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
     let mut pdu_buf: Vec<u8> = Vec::new();
     let mut create_done = false;
     let mut last_rx = Instant::now();
+    let mut last_keepalive = last_rx;
     let mut last_send_progress = Instant::now();
     let mut logged_data = false;
+    let mut logged_data_ack = false;
     let mut sent_dvc = false;
     let drop_marker = std::env::var_os("CLAWRDP_UDP_TEST_DROP_FILE").map(std::path::PathBuf::from);
     loop {
@@ -366,12 +387,23 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
             last_rx = Instant::now();
         }
 
-        if rudp.unacked_count() == 0 || rudp.unacked_count() < pending_before {
+        let pending_after = rudp.unacked_count();
+        if logged_data && !logged_data_ack && pending_after < pending_before {
+            info!(%peer, version = syn.version, request_id = expected.request_id, "Peer acknowledged UDP data after DVC transmission");
+            logged_data_ack = true;
+        }
+        if pending_after == 0 || pending_after < pending_before {
             last_send_progress = Instant::now();
         } else if last_send_progress.elapsed() > Duration::from_secs(3) {
             return Err("UDP tunnel delivery timeout (no ACK progress)".into());
         }
-        if last_rx.elapsed() > Duration::from_secs(30) {
+        if last_keepalive.elapsed() >= Duration::from_secs(15) {
+            if let Transport::V2(transport) = &rudp && let Some(packet) = transport.keepalive() {
+                socket.send_to(&packet, peer).ok();
+            }
+            last_keepalive = Instant::now();
+        }
+        if last_rx.elapsed() > rudp.idle_timeout() {
             return Err("idle timeout".into());
         }
     }
@@ -462,22 +494,22 @@ fn process_tunnel_pdus(
 // ---------------------------------------------------------------------------
 
 struct TunnelIo {
-    /// Bytes from the client (delivered RDPUDP2 chunks) that TLS will read.
+    /// Ordered bytes from the client that TLS will read.
     inbox: Vec<u8>,
-    /// TLS record bytes to send, segmented into RDPUDP2 DATA on flush.
+    /// TLS record bytes to send, segmented into UDP payloads on flush.
     pending_out: Vec<u8>,
     /// Datagrams ready to hit the UDP socket.
     outbound: VecDeque<Vec<u8>>,
-    mtu: u16,
+    chunk_size: usize,
 }
 
 impl TunnelIo {
-    fn new(mtu: u16) -> Self {
+    fn new(mtu: u16, data_overhead: usize) -> Self {
         Self {
             inbox: Vec::new(),
             pending_out: Vec::new(),
             outbound: VecDeque::new(),
-            mtu,
+            chunk_size: usize::from(mtu) - data_overhead,
         }
     }
 
@@ -509,10 +541,8 @@ impl Write for TunnelIo {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        // Segment into RDPUDP2 DATA datagrams (2-byte channel seq prefix inside).
-        let chunk = (self.mtu as usize).saturating_sub(16).max(64);
         while !self.pending_out.is_empty() {
-            let n = chunk.min(self.pending_out.len());
+            let n = self.chunk_size.min(self.pending_out.len());
             let piece: Vec<u8> = self.pending_out.drain(..n).collect();
             self.outbound.push_back(piece);
         }
@@ -520,15 +550,75 @@ impl Write for TunnelIo {
     }
 }
 
-/// Sends everything queued by TunnelIo through the RDPUDP2 reliable channel.
+enum Transport {
+    V2(ReliableUdp),
+    V3(RdpUdp2Server),
+}
+
+impl Transport {
+    fn data_overhead(&self) -> usize {
+        match self {
+            Self::V2(_) => crate::rdpudp::DATA_OVERHEAD,
+            Self::V3(_) => 16,
+        }
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        match self {
+            Self::V2(_) => Duration::from_secs(65),
+            Self::V3(_) => Duration::from_secs(30),
+        }
+    }
+
+    fn unacked_count(&self) -> usize {
+        match self {
+            Self::V2(transport) => transport.unacked_count(),
+            Self::V3(transport) => transport.unacked_count(),
+        }
+    }
+
+    fn can_send(&self) -> bool {
+        match self {
+            Self::V2(transport) => transport.can_send(),
+            Self::V3(transport) => transport.unacked_count() < usize::from(transport.peer_window),
+        }
+    }
+
+    fn send_data(&mut self, bytes: &[u8]) -> Vec<u8> {
+        match self {
+            Self::V2(transport) => transport.send_data(bytes),
+            Self::V3(transport) => transport.send_data(bytes),
+        }
+    }
+
+    fn feed(&mut self, bytes: &mut [u8]) -> Option<FeedOutcome> {
+        match self {
+            Self::V2(transport) => transport.feed(bytes),
+            Self::V3(transport) => Some(transport.feed(bytes)),
+        }
+    }
+
+    fn retransmit(&mut self, now: Instant, next_retransmit: &mut Instant) -> Vec<Vec<u8>> {
+        match self {
+            Self::V2(transport) => transport.retransmit(now),
+            Self::V3(transport) if now >= *next_retransmit => {
+                *next_retransmit = now + RETRANSMIT_INTERVAL;
+                transport.retransmit_all()
+            }
+            Self::V3(_) => Vec::new(),
+        }
+    }
+}
+
+/// Sends everything queued by TunnelIo that fits the current send window.
 fn flush_outbound(
     socket: &UdpSocket,
     peer: SocketAddr,
-    rudp: &mut RdpUdp2Server,
+    rudp: &mut Transport,
     io: &mut TunnelIo,
 ) -> usize {
     let mut sent = 0;
-    while rudp.unacked_count() < usize::from(rudp.peer_window) {
+    while rudp.can_send() {
         let Some(piece) = io.outbound.pop_front() else { break };
         let dgram = rudp.send_data(&piece);
         if socket.send_to(&dgram, peer).is_ok() {
@@ -543,7 +633,7 @@ fn flush_outbound(
 fn pump_socket(
     socket: &UdpSocket,
     peer: SocketAddr,
-    rudp: &mut RdpUdp2Server,
+    rudp: &mut Transport,
     io: &mut TunnelIo,
     next_retransmit: &mut Instant,
     wait: Duration,
@@ -551,23 +641,21 @@ fn pump_socket(
     let deadline = Instant::now() + wait;
     loop {
         let now = Instant::now();
-        if now >= *next_retransmit {
-            for dgram in rudp.retransmit_all() {
-                socket.send_to(&dgram, peer).ok();
-            }
-            *next_retransmit = now + RETRANSMIT_INTERVAL;
+        for dgram in rudp.retransmit(now, next_retransmit) {
+            socket.send_to(&dgram, peer).ok();
         }
         let mut buf = [0u8; 2048];
         match socket.recv_from(&mut buf) {
             Ok((n, from)) if from == peer => {
-                let outcome = rudp.feed(&mut buf[..n]);
-                for dgram in &outcome.transmit {
-                    socket.send_to(dgram, peer).ok();
+                if let Some(outcome) = rudp.feed(&mut buf[..n]) {
+                    for dgram in &outcome.transmit {
+                        socket.send_to(dgram, peer).ok();
+                    }
+                    for chunk in &outcome.delivered {
+                        io.push_inbound(chunk);
+                    }
+                    return Ok(true);
                 }
-                for chunk in &outcome.delivered {
-                    io.push_inbound(chunk);
-                }
-                return Ok(true);
             }
             Ok(_) => {}
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -593,8 +681,8 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let peer = client.local_addr().unwrap();
-        let mut rudp = RdpUdp2Server::accepted(consts::MTU, consts::RECEIVE_WINDOW);
-        let mut io = TunnelIo::new(consts::MTU);
+        let mut rudp = Transport::V3(RdpUdp2Server::accepted(consts::MTU, consts::RECEIVE_WINDOW));
+        let mut io = TunnelIo::new(consts::MTU, rudp.data_overhead());
         let lost_packet = rudp.send_data(b"simulated dropped datagram");
         let mut retry_at = Instant::now() + Duration::from_secs(5);
         let original_deadline = retry_at;
@@ -674,11 +762,26 @@ mod tests {
         syn
     }
 
+    #[test]
+    fn syn_diagnostics_distinguish_short_packets_and_unsupported_versions() {
+        use crate::rdpudp2::SynRejection;
+
+        assert_eq!(parse_syn(&[0; 12]).err(), Some(SynRejection::TooShort));
+        let mut syn = client_syn(b"clawrdp-testckey");
+        assert!(parse_syn(&syn).is_ok());
+        syn[50..52].copy_from_slice(&0x0002u16.to_be_bytes());
+        assert_eq!(parse_syn(&syn).unwrap().version, consts::PROTOCOL_VERSION_2);
+        assert!(parse_syn(&syn).unwrap().cookie_hash.is_none());
+        syn[50..52].copy_from_slice(&0x0300u16.to_be_bytes());
+        assert_eq!(parse_syn(&syn).err(), Some(SynRejection::UnsupportedVersion(0x0300)));
+    }
+
     /// Minimal reliable-channel client for the test: segments bytes into DATA
     /// datagrams, ACKs the server's DATA, reassembles inbound payloads in order.
     struct MiniClient {
         socket: UdpSocket,
         peer: SocketAddr,
+        v2: Option<ReliableUdp>,
         out_seq: u16,
         in_next: u16,
         inbox: Vec<u8>,
@@ -686,6 +789,11 @@ mod tests {
 
     impl MiniClient {
         fn send_data(&mut self, payload: &[u8]) {
+            if let Some(v2) = &mut self.v2 {
+                let datagram = v2.send_data(payload);
+                self.socket.send_to(&datagram, self.peer).unwrap();
+                return;
+            }
             let seq = self.out_seq;
             self.out_seq = seq16::add(self.out_seq, 1);
             let d = data_datagram(seq, seq, 1, payload);
@@ -702,6 +810,17 @@ mod tests {
                 match self.socket.recv_from(&mut buf) {
                     Ok((n, from)) => {
                         self.peer = from;
+                        if let Some(v2) = &mut self.v2 {
+                            let outcome = v2.feed(&buf[..n]).expect("v2 datagram");
+                            for packet in outcome.transmit {
+                                self.socket.send_to(&packet, self.peer).unwrap();
+                            }
+                            if outcome.delivered.is_empty() {
+                                continue;
+                            }
+                            self.inbox.extend(outcome.delivered.into_iter().flatten());
+                            return true;
+                        }
                         let (ptype, flags, payload) =
                             crate::rdpudp2::parse(&mut buf[..n]).expect("parse datagram");
                         if ptype != crate::rdpudp2::packet_type::STANDARD {
@@ -752,7 +871,8 @@ mod tests {
 
     impl Write for MiniClient {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            for piece in buf.chunks((consts::MTU as usize).saturating_sub(16).max(64)) {
+            let overhead = if self.v2.is_some() { crate::rdpudp::DATA_OVERHEAD } else { 16 };
+            for piece in buf.chunks(usize::from(consts::MTU) - overhead) {
                 self.send_data(piece);
             }
             Ok(buf.len())
@@ -765,32 +885,60 @@ mod tests {
     /// Full mstsc-simulation: SYN(cookieHash) → SYNACK → TLS → TunnelCreate → S_OK.
     #[test]
     fn udp_tunnel_end_to_end() {
+        test_tunnel(consts::PROTOCOL_VERSION_3);
+    }
+
+    #[test]
+    fn udp_v2_tunnel_end_to_end() {
+        test_tunnel(consts::PROTOCOL_VERSION_2);
+    }
+
+    fn empty_v2_ack(sequence: u32) -> Vec<u8> {
+        let mut packet = Vec::from(sequence.to_be_bytes());
+        packet.extend_from_slice(&consts::RECEIVE_WINDOW.to_be_bytes());
+        packet.extend_from_slice(&consts::FLAG_ACK.to_be_bytes());
+        packet.extend_from_slice(&[0; 4]);
+        packet
+    }
+
+    fn test_tunnel(version: u16) {
         let (cert_der, key_der) = test_identity();
         let ctx = build_tls_context(&cert_der, &key_der).expect("tls ctx");
 
         let request_id: u32 = 77_1234;
         let cookie: [u8; 16] = *b"clawrdp-testckey";
-        let tunnel = expect_tunnel(request_id, cookie);
+        let tunnel = Arc::new(Tunnel::default());
+        let expected = ExpectedTunnel {
+            request_id,
+            cookie,
+            peer_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            tunnel: Arc::clone(&tunnel),
+        };
 
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
         let server_addr = server.local_addr().unwrap();
 
         let srv_thread = std::thread::spawn(move || {
-            let _ = run_tunnel(&server, &ctx);
+            let _ = run_expected_tunnel(&server, &ctx, &expected);
         });
 
         std::thread::sleep(Duration::from_millis(50));
 
         // Phase 1: SYN → SYNACK.
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let syn = client_syn(&cookie);
+        let mut syn = client_syn(&cookie);
+        if version == consts::PROTOCOL_VERSION_2 {
+            syn[16..48].fill(0x51); // Ordinary correlation ID, unrelated to the cookie.
+            syn[50..52].copy_from_slice(&version.to_be_bytes());
+        }
         client.send_to(&syn, server_addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut buf = [0u8; 2048];
         let (n, from) = client.recv_from(&mut buf).expect("recv SYNACK");
         assert_eq!(n, consts::SYNACK_SIZE, "SYNACK is MTU-padded");
         let ack_flags = u16::from_be_bytes([buf[6], buf[7]]);
+        assert_eq!(&buf[18..20], &version.to_be_bytes());
         assert_eq!(
             ack_flags,
             crate::rdpudp2::consts::FLAG_SYN
@@ -799,9 +947,19 @@ mod tests {
             "SYNACK flags per the reference"
         );
 
+        let v2 = if version == consts::PROTOCOL_VERSION_2 {
+            let server_initial = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+            let mut v2 = ReliableUdp::accepted(server_initial, 900, consts::RECEIVE_WINDOW, Vec::new());
+            v2.feed(&empty_v2_ack(900)).expect("local v2 client ready");
+            client.send_to(&empty_v2_ack(server_initial), from).unwrap();
+            Some(v2)
+        } else {
+            None
+        };
         let mut client_io = MiniClient {
             socket: client,
             peer: from,
+            v2,
             out_seq: 1,
             in_next: consts::INITIAL_SEQUENCE,
             inbox: Vec::new(),
@@ -843,7 +1001,8 @@ mod tests {
         tls.flush().unwrap();
 
         let mut resp = [0u8; 64];
-        let rn = tls.ssl_read(&mut resp).expect("recv CREATERESPONSE");
+        let count = tls.ssl_read(&mut resp).expect("recv CREATERESPONSE");
+        assert_eq!(count, RDPTUNNEL_HEADER_LENGTH + 4);
         assert_eq!(resp[0] & 0x0F, RDPTUNNEL_ACTION_CREATERESPONSE, "response action");
         let plen = u16::from_le_bytes([resp[1], resp[2]]) as usize;
         assert_eq!(plen, 4);

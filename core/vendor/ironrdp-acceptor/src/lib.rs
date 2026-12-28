@@ -98,6 +98,19 @@ where
     }
 }
 
+/// Pause an initial handshake after the license response and before Demand Active.
+/// This lets an authenticated server offer optional multitransport in the connection sequence.
+pub async fn accept_through_licensing<S>(framed: &mut Framed<S>, acceptor: &mut Acceptor) -> ConnectorResult<()>
+where
+    S: FramedRead + FramedWrite,
+{
+    let mut buf = WriteBuf::new();
+    while !matches!(acceptor.state, AcceptorState::CapabilitiesSendServer { .. }) {
+        single_sequence_step(framed, acceptor, &mut buf).await?;
+    }
+    Ok(())
+}
+
 #[instrument(level = "trace", skip_all, ret)]
 async fn perform_credssp_step<S, N>(
     framed: &mut Framed<S>,

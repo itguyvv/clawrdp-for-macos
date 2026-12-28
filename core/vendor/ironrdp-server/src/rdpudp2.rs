@@ -4,15 +4,14 @@
 //! `reference/ms-rdpeudp/`). Used by the ClawRDP UDP transport (server side).
 //!
 //! Scope of this implementation (documented simplifications against the reference):
-//! - v3 only (mstsc negotiates version 0x0101; v1/v2 SYNs are refused, like FreeRDP).
+//! - v3 only. A client offering v1 or v2 needs the MS-RDPEUDP data path.
 //! - Reliable DATA with reorder buffer and cumulative short ACKs. The reference's ACK
 //!   vectors for behind-window retransmits are deferred (a 6 ms path rarely needs them;
 //!   the client retransmits anything we fail to ack).
 //! - Fixed retransmission policy (call [`RdpUdp2Server::retransmit_all`] on a timer; no
 //!   RTT research/congestion research yet).
-//! - No FEC/lossy mode and no v1/v2 (server graphics stay on TCP until P4).
-//! - Cookie validation is left to the caller (our server accepts the first v3 SYN after
-//!   the client's Multitransport Request; the reference matches SYNs by cookie hash).
+//! - Reliable transport only.
+//! - The caller binds the v3 SYN to the Multitransport Request by checking its cookie hash.
 //!
 //! Wire format ([MS-RDPEUDP2] 2.2.1, ported from `v3_packet_init`/`v3_send_packet`):
 //! datagram = prefix byte + (header u16 LE + payload), then bytes 0 and 7 swap places.
@@ -42,6 +41,7 @@ pub mod packet_type {
 
 /// [MS-RDPEUDP2] constants ported from the reference.
 pub mod consts {
+    pub const PROTOCOL_VERSION_2: u16 = 0x0002;
     pub const PROTOCOL_VERSION_3: u16 = 0x0101;
     pub const VERSION_INFO_VALID: u16 = 0x0001;
     /// SYN is padded to at least this size.
@@ -140,6 +140,7 @@ pub fn build(packet_type: u8, flags: u16, payload: &[u8]) -> Vec<u8> {
 /// SYN flag bits (FEC-header `flags` field, big endian).
 pub mod syn_flags {
     pub const SYN: u16 = 0x0001;
+    pub const SYNLOSSY: u16 = 0x0200;
     pub const CORRELATION_ID: u16 = 0x0800;
     pub const SYNEX: u16 = 0x1000;
 }
@@ -154,87 +155,65 @@ pub fn is_syn(datagram: &[u8]) -> bool {
     flags & syn_flags::SYN != 0
 }
 
-/// Builds the SYN+ACK datagram for an accepted v3 client SYN (`build_syn_ack` in the
-/// reference): big-endian fields, zero-padded to MTU.
-/// Returns `(datagram, negotiated_mtu)` or `None` when the SYN is not a valid v3 SYN.
+/// Builds the SYN+ACK for the accepted version, padded to the negotiated MTU.
 pub fn build_syn_ack(
-    syn: &[u8],
+    syn: &SynInfo,
     server_initial_sequence: u32,
     server_receive_window: u16,
-) -> Option<(Vec<u8>, u16)> {
-    let n = syn.len();
-    if n < consts::SYN_MIN_LEN {
-        return None;
-    }
-    // RDPUDP_FEC_HEADER
-    let window = u16::from_be_bytes([syn[4], syn[5]]);
-    let flags = u16::from_be_bytes([syn[6], syn[7]]);
-    // RDPUDP_SYNDATA_PAYLOAD
-    let client_initial = u32::from_be_bytes([syn[8], syn[9], syn[10], syn[11]]);
-    let up_mtu = u16::from_be_bytes([syn[12], syn[13]]);
-    let down_mtu = u16::from_be_bytes([syn[14], syn[15]]);
-    let _ = window;
-
-    // Optional correlation id (32 bytes) after the SYNDATA payload.
-    let mut pos = 16usize;
-    if flags & syn_flags::CORRELATION_ID != 0 {
-        pos += 32;
-    }
-    // RDPUDP_SYNDATAEX_PAYLOAD: synExFlags(2 BE) + version(2 BE).
-    let mut version = 0u16;
-    if flags & syn_flags::SYNEX != 0 && pos + 4 <= n {
-        version = u16::from_be_bytes([syn[pos + 2], syn[pos + 3]]);
-    }
-    if version != consts::PROTOCOL_VERSION_3 {
-        return None; // like the reference: only v3 is implemented server-side
-    }
-
-    // Neither end sends more than the smaller of the two MTUs, clamped to [MIN, MTU].
-    let mut mtu = up_mtu.min(down_mtu);
-    if mtu > consts::MTU {
-        mtu = consts::MTU;
-    }
-    if mtu < consts::MIN_MTU {
-        mtu = consts::MIN_MTU;
-    }
-    // A SYN shorter than the negotiated MTU is rejected (possible spoof).
-    if (n as u16) < mtu {
-        return None;
-    }
-
-    // SYNACK: big-endian fields, zero-padded to exactly MTU bytes (`build_syn_ack`).
-    let mut out = vec![0u8; consts::SYNACK_SIZE];
-    out[0..4].copy_from_slice(&client_initial.to_be_bytes()); // snSourceAck
+) -> Vec<u8> {
+    let mut out = vec![0u8; usize::from(syn.mtu)];
+    out[0..4].copy_from_slice(&syn.initial_sequence.to_be_bytes()); // snSourceAck
     out[4..6].copy_from_slice(&server_receive_window.to_be_bytes());
     let ack_flags: u16 = consts::FLAG_SYN | consts::FLAG_ACK | consts::FLAG_SYNEX;
     out[6..8].copy_from_slice(&ack_flags.to_be_bytes());
     out[8..12].copy_from_slice(&server_initial_sequence.to_be_bytes());
-    out[12..14].copy_from_slice(&mtu.to_be_bytes()); // upstream MTU
-    out[14..16].copy_from_slice(&mtu.to_be_bytes()); // downstream MTU
+    out[12..14].copy_from_slice(&syn.mtu.to_be_bytes()); // upstream MTU
+    out[14..16].copy_from_slice(&syn.mtu.to_be_bytes()); // downstream MTU
     out[16..18].copy_from_slice(&consts::VERSION_INFO_VALID.to_be_bytes());
-    out[18..20].copy_from_slice(&consts::PROTOCOL_VERSION_3.to_be_bytes());
-    Some((out, mtu))
+    out[18..20].copy_from_slice(&syn.version.to_be_bytes());
+    out
 }
 
-/// Parsed v3 SYN info (mirrors `rdpudp_accept` + `rdpudp_get_syn_cookie_hash`).
+/// Parsed reliable SYN according to MS-RDPEUDP.
 pub struct SynInfo {
     pub mtu: u16,
     pub peer_window: u16,
+    pub initial_sequence: u32,
+    pub version: u16,
     /// The 32-byte cookie hash (SHA-256 of the Multitransport Request's
     /// securityCookie) carried by mstsc's SYN. `None` when absent.
     pub cookie_hash: Option<[u8; 32]>,
 }
 
-/// Parses a v3 SYN per the reference wire layout:
-/// snSourceAck(4BE) window(2BE) flags(2BE) initial(4BE) upMtu(2BE) downMtu(2BE)
-/// [correlationId(32) if CORRELATION_ID] synExFlags(2BE) version(2BE) [cookieHash(32)].
-/// The cookieHash position depends on the CORRELATION_ID flag, exactly like
-/// `rdpudp_get_syn_cookie_hash` (freerdp_rdpudp.c:3411).
-pub fn parse_syn(datagram: &[u8]) -> Option<SynInfo> {
-    if !is_syn(datagram) || datagram.len() < consts::SYN_MIN_LEN {
-        return None;
+/// Header validation failures that can be logged without recording the offer binding.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SynRejection {
+    TooShort,
+    MissingSynFlag,
+    UnexpectedSynFlags,
+    MissingVersionExtension,
+    InvalidVersionFlag,
+    UnsupportedVersion(u16),
+    TruncatedCorrelationId,
+    TruncatedCookieHash,
+    ShorterThanNegotiatedMtu(u16),
+}
+
+/// Parses the shared RDP-UDP handshake and rejects versions without a data path.
+pub fn parse_syn(datagram: &[u8]) -> Result<SynInfo, SynRejection> {
+    if datagram.len() < consts::SYN_MIN_LEN {
+        return Err(SynRejection::TooShort);
+    }
+    if !is_syn(datagram) {
+        return Err(SynRejection::MissingSynFlag);
     }
     let flags = u16::from_be_bytes([datagram[6], datagram[7]]);
+    if flags & (syn_flags::SYNLOSSY | consts::FLAG_ACK) != 0 {
+        return Err(SynRejection::UnexpectedSynFlags);
+    }
+    if flags & syn_flags::SYNEX == 0 {
+        return Err(SynRejection::MissingVersionExtension);
+    }
     let window = u16::from_be_bytes([datagram[4], datagram[5]]);
     let up_mtu = u16::from_be_bytes([datagram[12], datagram[13]]);
     let down_mtu = u16::from_be_bytes([datagram[14], datagram[15]]);
@@ -244,7 +223,7 @@ pub fn parse_syn(datagram: &[u8]) -> Option<SynInfo> {
     if flags & syn_flags::CORRELATION_ID != 0 {
         // 2.2.2.9: mstsc carries the cookieHash as the SYN correlation id.
         if pos + 32 > datagram.len() {
-            return None;
+            return Err(SynRejection::TruncatedCorrelationId);
         }
         let mut h = [0u8; 32];
         h.copy_from_slice(&datagram[pos..pos + 32]);
@@ -252,35 +231,35 @@ pub fn parse_syn(datagram: &[u8]) -> Option<SynInfo> {
         pos += 32;
     }
     if pos + 4 > datagram.len() {
-        return None;
+        return Err(SynRejection::MissingVersionExtension);
     }
     let syn_ex_flags = u16::from_be_bytes([datagram[pos], datagram[pos + 1]]);
     let version = u16::from_be_bytes([datagram[pos + 2], datagram[pos + 3]]);
     pos += 4;
-    if syn_ex_flags & consts::VERSION_INFO_VALID == 0 || version != consts::PROTOCOL_VERSION_3 {
-        return None;
+    if syn_ex_flags & consts::VERSION_INFO_VALID == 0 {
+        return Err(SynRejection::InvalidVersionFlag);
     }
-    // Without the CORRELATION_ID flag the cookieHash follows the SYNEX payload.
-    if cookie_hash.is_none() {
+    if !matches!(version, consts::PROTOCOL_VERSION_2 | consts::PROTOCOL_VERSION_3) {
+        return Err(SynRejection::UnsupportedVersion(version));
+    }
+    // v2 binds the offer later in the TLS TunnelCreateRequest and carries no hash here.
+    if version == consts::PROTOCOL_VERSION_2 {
+        cookie_hash = None;
+    } else if cookie_hash.is_none() {
         if pos + 32 > datagram.len() {
-            return None;
+            return Err(SynRejection::TruncatedCookieHash);
         }
         let mut h = [0u8; 32];
         h.copy_from_slice(&datagram[pos..pos + 32]);
         cookie_hash = Some(h);
     }
 
-    let mut mtu = up_mtu.min(down_mtu);
-    if mtu > consts::MTU {
-        mtu = consts::MTU;
+    let mtu = up_mtu.min(down_mtu).clamp(consts::MIN_MTU, consts::MTU);
+    if datagram.len() < usize::from(mtu) {
+        return Err(SynRejection::ShorterThanNegotiatedMtu(mtu));
     }
-    if mtu < consts::MIN_MTU {
-        mtu = consts::MIN_MTU;
-    }
-    if (datagram.len() as u16) < mtu {
-        return None; // shorter than the negotiated MTU: possible spoof
-    }
-    Some(SynInfo { mtu, peer_window: window, cookie_hash })
+    let initial_sequence = u32::from_be_bytes([datagram[8], datagram[9], datagram[10], datagram[11]]);
+    Ok(SynInfo { mtu, peer_window: window, initial_sequence, version, cookie_hash })
 }
 
 /// Reliable datagram state for one IPv4 RDPUDP2/v3 tunnel. Packet sequence numbers

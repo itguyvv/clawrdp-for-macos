@@ -908,6 +908,12 @@ impl RdpServer {
         self.run_connection_with(stream, TransportTls::Managed).await
     }
 
+    /// Run RDP over a direct TCP connection whose peer can be matched to UDP.
+    pub async fn run_tcp_connection(&mut self, stream: tokio::net::TcpStream) -> Result<()> {
+        let peer = stream.peer_addr()?.ip().to_canonical();
+        self.run_connection_inner(stream, TransportTls::Managed, Some(peer)).await
+    }
+
     /// Run a single RDP connection over `stream`, choosing who performs the TLS
     /// handshake with `tls`.
     ///
@@ -982,6 +988,13 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
+        self.run_connection_inner(stream, tls, None).await
+    }
+
+    async fn run_connection_inner<S>(&mut self, stream: S, tls: TransportTls, peer_ip: Option<std::net::IpAddr>) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+    {
         // Per-connection state must start fresh: if the previous client
         // disconnected while it had sent `SuppressOutput { None }` (e.g.,
         // closed the mstsc window while minimized so the matching resume
@@ -1002,7 +1015,10 @@ impl RdpServer {
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
         acceptor.set_honor_client_desktop_size(self.opts.honor_client_desktop_size);
         #[cfg(feature = "egfx")]
-        if self.gfx_factory.is_some() && crate::udp_transport::listener_ready() {
+        if matches!(&self.opts.security, RdpServerSecurity::Hybrid(_))
+            && self.gfx_factory.is_some()
+            && crate::udp_transport::listener_ready()
+        {
             acceptor.enable_reliable_udp();
         }
 
@@ -1026,20 +1042,20 @@ impl RdpServer {
                         .accept(stream)
                         .await
                         .context("failed to accept TLS connection")?;
-                    self.finalize_after_upgrade(TokioFramed::new(accept), acceptor, "TLS connection")
+                    self.finalize_after_upgrade(TokioFramed::new(accept), acceptor, "TLS connection", peer_ip)
                         .await?;
                 }
                 TransportTls::AlreadyDone => {
                     // The stream is already past TLS (terminated at a lower
                     // layer, e.g. a WSS terminator); do NOT call
                     // tls_acceptor.accept on it.
-                    self.finalize_after_upgrade(TokioFramed::new(stream), acceptor, "TLS-offloaded stream")
+                    self.finalize_after_upgrade(TokioFramed::new(stream), acceptor, "TLS-offloaded stream", peer_ip)
                         .await?;
                 }
             },
 
             BeginResult::Continue(framed) => {
-                self.accept_finalize(framed, acceptor).await?;
+                self.accept_finalize(framed, acceptor, peer_ip).await?;
             }
         };
 
@@ -1056,6 +1072,7 @@ impl RdpServer {
         mut framed: TokioFramed<S>,
         mut acceptor: Acceptor,
         shutdown_label: &str,
+        peer_ip: Option<std::net::IpAddr>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
@@ -1082,7 +1099,7 @@ impl RdpServer {
             )?;
         }
 
-        let finalized = self.accept_finalize(framed, acceptor).await;
+        let finalized = self.accept_finalize(framed, acceptor, peer_ip).await;
         #[cfg(feature = "egfx")]
         { self.udp_graphics = None; }
         let framed = finalized?;
@@ -1161,7 +1178,7 @@ impl RdpServer {
                         drop(stream);
                     } else {
                         let started = tokio::time::Instant::now();
-                        let result = self.run_connection(stream).await;
+                        let result = self.run_tcp_connection(stream).await;
                         let duration = started.elapsed();
 
                         if let Err(ref error) = result {
@@ -1493,7 +1510,8 @@ impl RdpServer {
         writer: &mut impl FramedWrite,
         message_channel_id: u16,
         user_channel_id: u16,
-    ) -> Result<()> {
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> Result<Option<u32>> {
         use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 
@@ -1513,11 +1531,14 @@ impl RdpServer {
             channel_id: message_channel_id,
             user_data: encode_vec(&pdu)?.into(),
         }))?;
-        let tunnel = crate::udp_transport::expect_tunnel(request_id, security_cookie);
+        let Some(tunnel) = crate::udp_transport::expect_tunnel(request_id, security_cookie, peer_ip) else {
+            info!("UDP already reserved for another connection; graphics stay on TCP");
+            return Ok(None);
+        };
         self.udp_graphics = Some(GraphicsTransport::new(request_id, tunnel));
         writer.write_all(&message).await?;
-        info!(request_id, "Multitransport Request sent (reliable UDP; EGFX remains on TCP pending Soft-Sync)");
-        Ok(())
+        info!(request_id, "Multitransport Request sent before Demand Active (reliable UDP; EGFX remains on TCP pending Soft-Sync)");
+        Ok(Some(request_id))
     }
 
     #[cfg(feature = "egfx")]
@@ -1886,10 +1907,12 @@ impl RdpServer {
         }
 
         #[cfg(feature = "egfx")]
-        if !result.reactivation && result.reliable_udp && self.gfx_handle.is_some()
-            && let Some(message_channel) = result.message_channel_id
+        if let Some(response) = &result.multitransport_response
+            && let Some(udp) = self.udp_graphics.as_mut()
         {
-            self.start_udp_graphics(writer, message_channel, result.user_channel_id).await?;
+            info!(request_id = response.request_id, hr_response = response.hr_response,
+                "Multitransport Response received during connection finalization");
+            udp.confirm_tunnel(response.request_id, response.hr_response);
         }
 
         let state = self
@@ -2177,10 +2200,24 @@ impl RdpServer {
         }
     }
 
-    async fn accept_finalize<S>(&mut self, mut framed: TokioFramed<S>, mut acceptor: Acceptor) -> Result<TokioFramed<S>>
+    async fn accept_finalize<S>(&mut self, mut framed: TokioFramed<S>, mut acceptor: Acceptor, _peer_ip: Option<std::net::IpAddr>) -> Result<TokioFramed<S>>
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
+        #[cfg(feature = "egfx")]
+        if matches!(&self.opts.security, RdpServerSecurity::Hybrid(_))
+            && self.gfx_handle.is_some() && crate::udp_transport::listener_ready()
+        {
+            with_auth_context(
+                ironrdp_acceptor::accept_through_licensing(&mut framed, &mut acceptor).await,
+                "failed to complete licensing before multitransport",
+            )?;
+            if let Some((message, user)) = acceptor.multitransport_channels()
+                && let Some(request_id) = self.start_udp_graphics(&mut framed, message, user, _peer_ip).await?
+            {
+                acceptor.expect_multitransport_response(request_id);
+            }
+        }
         loop {
             let (new_framed, result) = with_auth_context(
                 ironrdp_acceptor::accept_finalize(framed, &mut acceptor).await,

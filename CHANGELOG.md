@@ -4,6 +4,23 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [1.0.3] — 2026-12-28
+
+### Added
+
+- Opt-in reliable RDP-UDP version 2 for Windows Remote Desktop (mstsc), alongside the existing version 3 transport. Enable it with `CLAWRDP_RDP_UDP=1`.
+- EGFX Soft-Sync moves graphics to UDP after tunnel negotiation. If the tunnel drops, ClawRDP reopens the graphics channel on TCP in the same session.
+
+### Fixed
+
+- Send the multitransport offer after licensing and before Demand Active. Match the client's response to the offer during connection setup.
+- Preserve retransmission deadlines between socket polls and log UDP handshake, graphics routing, and fallback events.
+
+### Verified
+
+- Windows mstsc on a LAN at 3840 × 2160 using H.264 over reliable UDP v2. A deliberate UDP interruption restored 4K graphics over TCP without reconnecting, and mouse input continued.
+- WAN and sustained-use validation is pending. TCP remains the default.
+
 ## [1.0.2] — 2026-12-27
 
 ### Fixed

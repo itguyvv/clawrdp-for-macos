@@ -6,6 +6,7 @@ pub use {tokio, tokio_rustls};
 
 mod macros;
 pub mod rdpei;
+mod rdpudp;
 pub mod rdpudp2;
 pub mod udp_transport;
 #[cfg(feature = "egfx")]
