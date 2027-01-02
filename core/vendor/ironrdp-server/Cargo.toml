@@ -136,7 +136,7 @@ version = "0.9"
 version = "0.2"
 
 [dependencies.foreign-types]
-version = "0.3"
+version = "0.5"
 
 [dev-dependencies.tokio]
 version = "1"
