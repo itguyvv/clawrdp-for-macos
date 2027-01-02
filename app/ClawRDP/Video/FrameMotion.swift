@@ -27,25 +27,26 @@ struct FrameMotion {
         let count = cols * rows
         guard count > 0 else { return false }
         let pixels = base.assumingMemoryBound(to: UInt8.self)
-        var samples = [UInt8](repeating: 0, count: count)
+        let haveHistory = previous.count == count
+        if !haveHistory { previous = [UInt8](repeating: 0, count: count) }
+        var luma = 0
+        var sum = 0
+        var changedSamples = 0
         var index = 0
         for row in 0..<rows {
             let line = pixels + row * step * stride
             for col in 0..<cols {
-                samples[index] = line[col * step]
+                let sample = line[col * step]
+                let delta = abs(Int(sample) - Int(previous[index]))
+                luma += Int(sample)
+                sum += delta
+                if delta >= 12 { changedSamples += 1 }
+                previous[index] = sample
                 index += 1
             }
         }
-        lastMeanLuma = Double(samples.reduce(0) { $0 + Int($1) }) / Double(count)
-        defer { previous = samples }
-        guard previous.count == count else { return false }
-        var sum = 0
-        var changedSamples = 0
-        for i in 0..<count {
-            let delta = abs(Int(samples[i]) - Int(previous[i]))
-            sum += delta
-            if delta >= 12 { changedSamples += 1 }
-        }
+        lastMeanLuma = Double(luma) / Double(count)
+        guard haveHistory else { return false }
         // Real motion either touches a meaningful share of the grid (≥0.25%, e.g. a small
         // video window) or changes a larger area softly (mean luma change ≥1 of 255).
         return changedSamples >= max(8, count / 400) || sum >= count

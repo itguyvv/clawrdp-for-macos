@@ -92,3 +92,17 @@ extension MediaClockTests {
         XCTAssertEqual(tick(1381, 0.82), 0)
     }
 }
+
+extension MediaClockTests {
+    func testSparseMarkersRetainOneStreamAndIdleStops() {
+        var gate = AudioContinuity()
+        XCTAssertTrue(!gate.shouldSend(silent: true, pts: 0))
+        for i in 0..<2400 {
+            let active = i % 100 < 4
+            XCTAssertTrue(gate.shouldSend(silent: !active, pts: 1 + Double(i) / 50))
+        }
+        XCTAssertTrue(!gate.shouldSend(silent: true, pts: 50))
+        XCTAssertTrue(gate.shouldSend(silent: false, pts: 60))
+        XCTAssertTrue(!gate.shouldSend(silent: true, pts: 59))
+    }
+}

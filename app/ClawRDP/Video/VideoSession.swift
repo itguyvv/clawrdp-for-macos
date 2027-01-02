@@ -23,6 +23,7 @@ final class VideoSession: @unchecked Sendable {
     /// Monotonic counters; the controller turns deltas into per-second rates.
     struct Counters: Equatable {
         var capturedFrames = 0
+        var localUpdates = 0
         var encodeRequests = 0
         var encoderDrops = 0
         var paced = 0
@@ -107,6 +108,7 @@ final class VideoSession: @unchecked Sendable {
     let frameRate: Int
     let maxFrameRate: Int
     private var motion = FrameMotion()
+    private var damageActivity = DamageActivity()
     /// Mean luma (0...255) of the most recent captured frame, guarded by `lock`; 0 until the
     /// first frame. Lets the controller tell a black virtual display from a sending failure.
     private var lastCapturedLuma: Double = 0
@@ -239,6 +241,8 @@ final class VideoSession: @unchecked Sendable {
         let (changed, state) = lock.withLock {
             guard !paused else { return (nil as Int?, nil as AdaptiveBitrate?) }
             let now = ProcessInfo.processInfo.systemUptime
+            let tiny = damageActivity.finishInterval()
+            if tiny { counters.localUpdates += 1 }
             let useful = usefulFrames
             usefulFrames = 0
             let bytes = counters.sentBytes - recentBytes
@@ -251,7 +255,7 @@ final class VideoSession: @unchecked Sendable {
             let changed = adaptive?.update(sample, sentBytes: bytes)
             if let adaptive {
                 cadence.observe(sample, active: captureClock, moving: now < motionUntil,
-                                bytes: bytes, encodeMS: ms, budget: adaptive.current, congested: adaptive.congested, useful: useful)
+                                bytes: bytes, encodeMS: ms, budget: adaptive.current, congested: adaptive.congested, useful: useful, tinyDamage: tiny)
             }
             return (changed, adaptive)
         }
@@ -279,7 +283,7 @@ final class VideoSession: @unchecked Sendable {
         log.info("Encoder \(settings.width)x\(settings.height) hw=\(encoder.isHardwareAccelerated, privacy: .public) \(encoder.encoderID, privacy: .public)")
 
         let capture = ScreenCapture(
-            onFrame: { [weak self] buffer, time, _ in self?.handle(buffer, time) },
+            onFrame: { [weak self] buffer, time, rects in self?.handle(buffer, time, rects) },
             onStop: { [weak self] _ in self?.log.notice("Capture ended") })
         try await capture.start(.init(
             contentWidth: contentWidth, contentHeight: contentHeight,
@@ -609,7 +613,7 @@ final class VideoSession: @unchecked Sendable {
                                  mask: mask, audit: audit, stats: &stats)
     }
 
-    private func handle(_ buffer: CVPixelBuffer, _ time: CMTime) {
+    private func handle(_ buffer: CVPixelBuffer, _ time: CMTime, _ rects: [CGRect]?) {
         let now = ProcessInfo.processInfo.systemUptime
         var moved = false
         if now >= nextLuma {
@@ -617,6 +621,7 @@ final class VideoSession: @unchecked Sendable {
             nextLuma = now + 0.4
         }
         lock.withLock {
+            damageActivity.observe(rects, width: contentWidth, height: contentHeight)
             if moved { motionUntil = now + 1.25 }
             counters.capturedFrames += 1
             lastCapturedLuma = motion.lastMeanLuma
@@ -688,7 +693,9 @@ final class VideoSession: @unchecked Sendable {
             // First frame, resume, explicit refresh, or broken reference chain.
             // Switch to an independent access unit before leaving playback.
             // This preserves the last change even if the screen goes static.
-            let force = needKeyframe || (!presentation.isEmpty && (now < interactiveUntil ||
+            let delayed = (presentation.last?.due ?? 0) - MediaClock.now
+            let cutToInput = now < interactiveUntil && delayed > 1.0 / Double(max(1, captureClock))
+            let force = needKeyframe || (!presentation.isEmpty && (cutToInput ||
                 presentation.count >= 39 || presentationBytes >= 4_000_000))
             needKeyframe = false
             let quality = motionBudget.begin(now: now)

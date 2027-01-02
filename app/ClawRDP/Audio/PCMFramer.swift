@@ -22,3 +22,21 @@ enum PCMFramer {
         }
     }
 }
+
+/// Stop sending digital silence only after the source has been quiet for
+/// longer than a normal pause. Never defer the first non-silent packet.
+struct AudioContinuity {
+    private var lastSignal: Double?
+
+    mutating func shouldSend(silent: Bool, pts: Double) -> Bool {
+        if !silent {
+            lastSignal = pts
+            return true
+        }
+        guard let lastSignal, pts >= lastSignal, pts - lastSignal <= 2.5 else {
+            self.lastSignal = nil
+            return false
+        }
+        return true
+    }
+}

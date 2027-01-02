@@ -47,7 +47,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var outputID: ObjectIdentifier?
     private var saved: (Configuration, CGDirectDisplayID, SCContentFilter)?
     private var damageValid = false
-    private var nativeRawSize: CGSize?
+    private var nativeDamageSize: CGSize?
     /// Callback accounting for black-box diagnosis of "picture froze" reports. ScreenCaptureKit
     /// keeps calling the stream output every frame interval even for a static screen, with
     /// `.idle` status; only `.complete` buffers are forwarded. If the counters stop moving,
@@ -177,13 +177,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let scale = CGFloat(filter.pointPixelScale)
         let native = CGSize(width: config.displaySize.width * scale, height: config.displaySize.height * scale)
         let output = CGSize(width: config.contentWidth, height: config.contentHeight)
-        if config.pixelFormat == kCVPixelFormatType_32BGRA {
-            nativeRawSize = (native == output && config.contentRect == CGRect(origin: .zero, size: output)) ? output : nil
-            let enabled = nativeRawSize != nil
-            log.info("Raw damage mapping enabled=\(enabled, privacy: .public) scale=\(scale, privacy: .public)")
-        }
+        // AVC only uses coverage as a power hint. Never use a dirty
+        // rectangle to crop or reject an encoded reference.
+        let exact = native == output && config.contentRect == CGRect(origin: .zero, size: output)
+        log.info("Capture damage mapping enabled=\(exact, privacy: .public) scale=\(scale, privacy: .public)")
         let identity = ObjectIdentifier(stream)
         queue.sync {
+            nativeDamageSize = exact ? output : nil
             damageValid = false
             outputID = identity
         }
@@ -234,7 +234,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             return
         }
         var rects: [CGRect]?
-        if damageValid, let size = nativeRawSize,
+        if damageValid, let size = nativeDamageSize,
            CVPixelBufferGetWidth(pixelBuffer) == Int(size.width),
            CVPixelBufferGetHeight(pixelBuffer) == Int(size.height) {
             rects = RawDamage.rectangles(info?[.dirtyRects])

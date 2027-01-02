@@ -209,3 +209,32 @@ extension AdaptiveBitrateTests {
                              MotionBudget.refreshQP(width: 3840, height: 2160, budget: 40000000))
     }
 }
+
+extension AdaptiveBitrateTests {
+    func testSmallDamageIsAHintAndScrollWakesCapture() {
+        var activity = DamageActivity()
+        for _ in 0..<10 {
+            activity.observe([CGRect(x: 0, y: 0, width: 100, height: 80)], width: 3840, height: 2160)
+        }
+        XCTAssertTrue(activity.finishInterval())
+        XCTAssertTrue(!activity.finishInterval())
+        for rect in [CGRect(x: -1, y: 0, width: 30, height: 40), CGRect(x: 0, y: 0, width: 3840, height: 2160)] {
+            activity.observe([rect], width: 3840, height: 2160)
+            XCTAssertTrue(!activity.finishInterval())
+        }
+        var c = DisplayCadence(ceiling: 60)
+        for _ in 0..<2 {
+            c.observe(sample(15, sent: 30), active: 30, moving: false, bytes: 19000,
+                      encodeMS: 15, budget: 8000000, congested: false, useful: 18, tinyDamage: true)
+        }
+        XCTAssertEqual(c.desired, 10)
+        c.observe(sample(15, sent: 10), active: 10, moving: true, bytes: 20000,
+                  encodeMS: 15, budget: 8000000, congested: false, tinyDamage: true)
+        XCTAssertEqual(c.desired, 30)
+        for _ in 0..<3 {
+            c.observe(sample(15, sent: 30), active: 30, moving: true, bytes: 200000,
+                      encodeMS: 15, budget: 8000000, congested: false)
+        }
+        XCTAssertEqual(c.desired, 60)
+    }
+}

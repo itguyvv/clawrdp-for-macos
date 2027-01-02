@@ -24,7 +24,7 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     private let feedback: @Sendable () -> Double
     private let rateConverter = PCMSampleRate()
     private var lastRate = 0.0
-    private var lastSound = -1.0
+    private var continuity = AudioContinuity()
     private let onPCM: @Sendable (Data, UInt32) -> Bool
     private let onStop: @Sendable (Error) -> Void
     private let sampleRate: Int
@@ -182,11 +182,12 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         }
         sourceDriftMS = (pts - sourceStart - sourceDuration) * 1000
         sourceDuration += duration
-        // Preserve short silent intervals within speech, then return to idle.
-        if PCMConverter.isSilent(pcm) {
-            silent += 1
-            if now - lastSound > 1.0 { previousEnd = -1; return }
-        } else { lastSound = now }
+        let quiet = PCMConverter.isSilent(pcm)
+        if quiet { silent += 1 }
+        guard continuity.shouldSend(silent: quiet, pts: pts) else {
+            previousEnd = -1
+            return
+        }
         // Audio is the continuous reference. Varying a PCM FIFO delay
         // creates gaps on growth and bursts on shrink, even on a LAN.
         clock.audio(pts: pts, now: now, feedback: feedback())

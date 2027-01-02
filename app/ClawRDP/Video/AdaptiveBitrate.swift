@@ -128,6 +128,30 @@ struct AdaptiveBitrate: Equatable {
 // One observation per statistics interval. Distinguish a changing desktop
 // from a stationary screen that still supplies SCK callbacks. Avoid continuous
 // high-rate capture when the source, encoder or ACK window can't sustain it.
+struct DamageActivity {
+    private var frames = 0
+    private var tiny = 0
+    mutating func observe(_ rects: [CGRect]?, width: Int, height: Int) {
+        frames += 1
+        guard let rects, !rects.isEmpty, width > 0, height > 0 else { return }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        // Overlapping bounds overestimate work, which is safe for a hint.
+        let budget = bounds.width * bounds.height / 100
+        var area: CGFloat = 0
+        for r in rects {
+            guard !r.isEmpty, bounds.contains(r) else { return }
+            area += r.width * r.height
+            if area > budget { return }
+        }
+        tiny += 1
+    }
+
+    mutating func finishInterval() -> Bool {
+        defer { self = DamageActivity() }
+        return frames > 0 && tiny * 10 >= frames * 9
+    }
+}
+
 struct DisplayCadence {
     let ceiling: Int
     private(set) var desired: Int
@@ -143,10 +167,14 @@ struct DisplayCadence {
     }
 
     mutating func observe(_ sample: AdaptiveBitrate.Sample, active: Int, moving: Bool,
-                          bytes: Int, encodeMS: Double, budget: Int, congested: Bool, useful: Int? = nil) {
+                          bytes: Int, encodeMS: Double, budget: Int, congested: Bool, useful: Int? = nil, tinyDamage: Bool = false) {
         let base = min(ceiling, 30)
         cooldown = max(0, cooldown - 1)
-        quiet = !moving && bytes < 48_000 ? quiet + 1 : 0
+        // A small region may still be a playing video or active input.
+        // Use actual motion and coded bytes as independent vetoes.
+        let localChange = tinyDamage && bytes < 48_000 && !sample.audioActive
+        let lowWork = !moving && bytes < 48_000 && !sample.audioActive
+        quiet = lowWork ? quiet + 1 : 0
         // Lower capture itself when encoding/transport is discarding most
         // frames. Do not mistake a static, event-driven desktop for loss.
         let blocked = congested || sample.pressure >= 2 || sample.skippedFrames >= 5
@@ -157,13 +185,15 @@ struct DisplayCadence {
             cooldown = 3
             return
         }
-        if quiet >= 4 {
-            desired = min(quiet >= 8 && (useful ?? sample.framesSent) < 4 ? 10 : 15, base)
+        if quiet >= 4 || (localChange && quiet >= 2) {
+            desired = min(localChange || (quiet >= 6 && (useful ?? sample.framesSent) < 4) ? 10 : 15, base)
             healthy = 0
             slow = 0
             return
         }
-        if moving || bytes >= 48_000 { desired = max(base, desired) }
+        if moving || bytes >= 48_000 || sample.audioActive && sample.framesSent >= max(1, active - 2) {
+            desired = max(base, desired)
+        }
         let responsive = sample.progressed && sample.ackLatencyMs > 0 && sample.ackLatencyMs <= 42
         // At 60 Hz a 24/30 fps source often produces tiny repeat frames.
         // Use encoded size as a cheap activity hint; never drop references.
@@ -195,7 +225,7 @@ struct CaptureGovernor {
         let next = min(cap, desired <= 10 ? 10 : desired <= 15 ? 15 : desired <= 20 ? 20 : desired <= 30 ? 30 : cap)
         if candidate != next { candidate = next; since = now }
         let wake = active < 30 && next >= 30
-        let settle: Double = next < active ? 0.8 : 1.5
+        let settle: Double = next == 20 && active == 30 ? 1.5 : next < active ? 0.8 : 1.5
         guard active != next, wake || (now - since >= settle && now - lastChange >= (next < active ? 2 : 3)) else { return nil }
         lastChange = now
         return next

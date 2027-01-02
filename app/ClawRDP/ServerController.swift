@@ -558,7 +558,7 @@ extension ServerController {
             pipeline += " partial=\(now.partialScans) recovering=\(now.recovering) recoveries=\(now.recoveries)"
             pipeline += " sent=\(now.encodedFrames - now.unchanged) merged=\(now.coalesced)"
         } else {
-            pipeline += " merged=\(now.coalesced) paced=\(now.paced) captureHz=\(video.currentCaptureRate) pictureQP=\(now.pictureQP) scrollSent=\(now.scrollSent) vtDrops=\(now.encoderDrops) keyframes=\(now.keyframes) submitCap=\(video.activeFrameRate)"
+            pipeline += " merged=\(now.coalesced) paced=\(now.paced) captureHz=\(video.currentCaptureRate) pictureQP=\(now.pictureQP) scrollSent=\(now.scrollSent) tinyIntervals=\(now.localUpdates) vtDrops=\(now.encoderDrops) keyframes=\(now.keyframes) submitCap=\(video.activeFrameRate)"
         }
         log.notice("Video stats quiet=\(self.quietStatsSeconds, privacy: .public)s luma=\(lumaInt, privacy: .public): \(text, privacy: .public) · capture totals \(capture, privacy: .public) · \(pipeline, privacy: .public)")
     }
