@@ -314,3 +314,23 @@ struct MotionBudget {
         }
     }
 }
+
+/// The virtual display and SCK run on different clocks. Compose at 30 Hz
+/// after sustained low demand, but retain a 60 Hz mode for real motion.
+struct CompositorClock {
+    private var lowSince: Double?
+    mutating func update(now: Double, capture: Int, demand: Int, current: Int,
+                         playing: Bool) -> Int? {
+        if capture > 30 || demand > 30 {
+            lowSince = nil
+            return current < 60 ? 60 : nil
+        }
+        // No downshift in the middle of audio playback. Avoid changing the
+        // virtual display for a brief pause between scrolling gestures.
+        guard current == 60, !playing else { lowSince = nil; return nil }
+        if lowSince == nil { lowSince = now }
+        guard let since = lowSince, now - since >= 5 else { return nil }
+        lowSince = nil
+        return 30
+    }
+}

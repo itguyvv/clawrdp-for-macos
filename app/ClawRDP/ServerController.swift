@@ -491,6 +491,7 @@ extension ServerController {
         // black, the virtual display itself is blank (topology/display issue), not a sending
         // problem — say so loudly so a remote "black screen" report can be traced.
         if let core = server?.videoStats {
+            video.updateCompositor(displays.virtualDisplay, playing: core.audio_active != 0)
             // Frames the core refused (e.g. waiting for a keyframe) are drops too.
             let coreDropped = Int(core.frames_dropped - min(core.frames_dropped, lastCoreDropped))
             lastCoreDropped = core.frames_dropped

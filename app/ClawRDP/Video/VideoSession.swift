@@ -87,6 +87,17 @@ final class VideoSession: @unchecked Sendable {
     private var motionBudget = MotionBudget()
     private let automaticCapture: Bool
     private var cadence: DisplayCadence
+    private var compositor = CompositorClock()
+
+    @MainActor func updateCompositor(_ display: VirtualDisplay?, playing: Bool) {
+        guard automaticCapture, !isRaw, frameRate == 60, target.isVirtual,
+              let owned = display as? CGVirtualDisplayHandle, owned.displayID == target.displayID else { return }
+        let next = lock.withLock {
+            compositor.update(now: ProcessInfo.processInfo.systemUptime, capture: paused ? 0 : captureClock,
+                              demand: paused ? 0 : cadence.desired, current: owned.refreshRate, playing: playing)
+        }
+        if let next { _ = owned.retune(to: next, width: contentWidth, height: contentHeight) }
+    }
     private var captureClock: Int
     private var motionUntil = -Double.infinity
     private var wakeUntil = -Double.infinity

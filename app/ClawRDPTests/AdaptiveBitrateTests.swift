@@ -238,3 +238,20 @@ extension AdaptiveBitrateTests {
         XCTAssertEqual(c.desired, 60)
     }
 }
+
+extension AdaptiveBitrateTests {
+    func testCompositorWaitsForSustainedDemandAndRestores60() {
+        var clock = CompositorClock()
+        func tick(_ t: Double, _ capture: Int, _ demand: Int, _ current: Int, playing: Bool = false) -> Int? {
+            clock.update(now: t, capture: capture, demand: demand, current: current, playing: playing)
+        }
+        XCTAssertTrue(tick(0, 30, 30, 60) == nil)
+        XCTAssertTrue(tick(4, 15, 15, 60) == nil)
+        XCTAssertTrue(tick(5, 30, 30, 60, playing: true) == nil)
+        XCTAssertTrue(tick(6, 30, 30, 60) == nil)
+        XCTAssertEqual(tick(11, 30, 30, 60), 30)
+        XCTAssertTrue(tick(12, 30, 30, 30) == nil)
+        XCTAssertEqual(tick(13, 30, 60, 30, playing: true), 60)
+        XCTAssertTrue(tick(20, 60, 30, 60) == nil)
+    }
+}

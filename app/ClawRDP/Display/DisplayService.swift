@@ -74,8 +74,8 @@ final class DisplayService {
         }
         if useVirtual, provider.isAvailable {
             let hiDPI = Self.wantsHiDPI(width: width, height: height, scalePercent: scalePercent)
-            // Avoid composing at 60 Hz for a 30 fps consumer. Never change modes
-            // in response to transient motion, input or congestion.
+            // The requested rate is the session ceiling. Only our automatic
+            // video path may tune the active rate within this ceiling.
             let rate = frameRate <= 30 ? 30 : 60
             if virtualRate != rate { release() }
             if let existing = virtualDisplay {

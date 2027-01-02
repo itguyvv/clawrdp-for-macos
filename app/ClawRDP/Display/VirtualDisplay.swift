@@ -70,7 +70,9 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
     private var display: CGVirtualDisplay?
     let displayID: CGDirectDisplayID
     private var hiDPI: Bool
-    private let refreshRate: Int
+    private(set) var refreshRate: Int
+    private var canRetune = true
+    private var verifyingRate = false
     private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "display")
 
     /// Largest framebuffer we allow (Display Control caps the client at 3840×2400).
@@ -108,6 +110,7 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
         // Retina→1x keeps Retina semantics (2560×1600@2x → "1920×1200" became 960×600).
         guard let display, !(self.hiDPI && !hiDPI) else { return false }
         if self.hiDPI == hiDPI && hasSize(widthPixels, heightPixels) { return true }
+        verifyingRate = false
         let applied = autoreleasepool {
             display.apply(Self.settings(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI, refreshRate: refreshRate))
         }
@@ -120,6 +123,51 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
         let done = hasSize(widthPixels, heightPixels)
         log.info("Virtual display \(self.displayID) → \(widthPixels)x\(heightPixels) hiDPI=\(hiDPI) done=\(done)")
         return done
+    }
+
+    /// Only adjust a verified virtual mode in place. Preserve the display
+    /// object, pixel dimensions and mapping across compositor clock changes.
+    @MainActor func retune(to hz: Int, width: Int, height: Int) -> Bool {
+        guard canRetune, !verifyingRate, let display, hz == 30 || hz == 60, hz != refreshRate,
+              hasSize(width, height), CGDisplayIsOnline(displayID) != 0,
+              let current = CGDisplayCopyDisplayMode(displayID),
+              current.pixelWidth == width, current.pixelHeight == height,
+              abs(current.refreshRate - Double(refreshRate)) < 1 else { return false }
+        let before = CGDisplayBounds(displayID)
+        let applied = autoreleasepool {
+            display.apply(Self.settings(widthPixels: width, heightPixels: height,
+                                        hiDPI: hiDPI, refreshRate: hz))
+        }
+        guard applied else {
+            canRetune = false
+            log.notice("Virtual clock change declined by display")
+            return false
+        }
+        // WindowServer publishes the new mode asynchronously. Do not
+        // block the main actor or undo a valid switch during that interval.
+        verifyingRate = true
+        Task { @MainActor [weak self] in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, self.display != nil, self.verifyingRate else { return }
+                if let mode = CGDisplayCopyDisplayMode(self.displayID),
+                   mode.pixelWidth == width, mode.pixelHeight == height,
+                   CGDisplayBounds(self.displayID) == before, abs(mode.refreshRate - Double(hz)) < 1 {
+                    self.refreshRate = hz
+                    self.verifyingRate = false
+                    self.log.notice("Virtual compositor display=\(self.displayID, privacy: .public) Hz=\(hz, privacy: .public)")
+                    return
+                }
+            }
+            guard let self, self.verifyingRate, let owned = self.display else { return }
+            self.verifyingRate = false
+            self.canRetune = false
+            let restored = owned.apply(Self.settings(widthPixels: width, heightPixels: height,
+                                                      hiDPI: self.hiDPI, refreshRate: 60))
+            if restored { self.refreshRate = 60 }
+            self.log.notice("Virtual clock verification failed, restore=\(restored, privacy: .public)")
+        }
+        return true
     }
 
     /// Whether the display currently has this framebuffer size. Uses the bounds (points):
