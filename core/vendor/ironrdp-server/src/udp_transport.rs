@@ -597,16 +597,19 @@ struct SendBudget {
     window: usize,
     credit: usize,
     last_loss: Option<Instant>,
+    recovering: bool,
     epoch: Instant,
     burst: usize,
 }
 
 impl SendBudget {
     fn new(now: Instant) -> Self {
-        Self { window: 12, credit: 0, last_loss: None, epoch: now, burst: 0 }
+        Self { window: 12, credit: 0, last_loss: None, recovering: false, epoch: now, burst: 0 }
     }
 
     fn acknowledge(&mut self, count: usize) {
+        if count == 0 { return; }
+        self.recovering = false;
         // Probe only on real ACKs. Stop exponential growth on the first
         // loss or at 24 packets; peer window and burst limits always apply.
         if self.last_loss.is_none() && self.window < 24 {
@@ -621,10 +624,13 @@ impl SendBudget {
     }
 
     fn loss(&mut self, now: Instant) {
-        if self.last_loss.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250)) {
+        // A timer may retransmit the same outstanding flight many times.
+        // Only a new delivery ACK can end this loss episode.
+        if !self.recovering && self.last_loss.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250)) {
             self.window = (self.window / 2).max(4);
             self.credit = 0;
             self.last_loss = Some(now);
+            self.recovering = true;
         }
     }
 
@@ -846,6 +852,38 @@ mod tests {
     use super::*;
     use crate::rdpudp2::{data_datagram, seq16, short_ack};
     use std::net::{SocketAddr, UdpSocket};
+
+    #[test]
+    fn transient_loss_does_not_force_graphics_migration() {
+        use crate::soft_sync::GraphicsTransport;
+        let tunnel = Arc::new(Tunnel::default());
+        tunnel.mark_ready().unwrap();
+        let mut transport = GraphicsTransport::new(42, Arc::clone(&tunnel));
+        transport.confirm_tunnel(42, 0);
+        let t = Instant::now();
+        transport.requested(4, t);
+        assert_eq!(transport.confirm_soft_sync(true), Some(4));
+        tunnel.1.store(2, Ordering::Relaxed);
+        assert!(!transport.stalled(t, 6125, true));
+        assert!(!transport.stalled(t + Duration::from_millis(950), 6125, true));
+        assert!(!transport.stalled(t + Duration::from_millis(1200), 6128, true));
+        assert!(!transport.stalled(t + Duration::from_secs(2), 6128, true));
+        assert!(transport.stalled(t + Duration::from_millis(3200), 6128, true));
+    }
+
+    #[test]
+    fn repeated_timeouts_without_delivery_are_one_loss() {
+        let t = Instant::now();
+        let mut b = SendBudget::new(t);
+        b.acknowledge(12);
+        b.loss(t);
+        b.acknowledge(0);
+        b.loss(t + Duration::from_millis(600));
+        assert_eq!(b.window, 12);
+        b.acknowledge(1);
+        b.loss(t + Duration::from_secs(1));
+        assert_eq!(b.window, 6);
+    }
 
     #[test]
     fn send_budget_paces_and_recovers_without_reducing_peer_safety() {

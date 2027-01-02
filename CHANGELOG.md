@@ -4,6 +4,26 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [1.0.4] — 2027-01-03
+
+### Changed
+
+- Adapt capture, encoding and virtual display refresh to desktop activity and transport pressure. Automatic mode can target up to 60 fps at 4K.
+- Pause screen capture when the client suppresses output and request a complete frame when it resumes.
+- Pace audio packets and use client feedback to track A/V timing across changes in playback latency.
+
+### Fixed
+
+- Reduce repeated congestion-window cuts during a single loss episode. Allow transient stalls to recover before migrating graphics to TCP.
+- Detect a closed replacement graphics channel promptly. Keep bitmap updates active while probing for H.264 and ignore delayed messages from retired channels.
+- Preserve the virtual display during bitmap recovery to avoid disrupting the audio source.
+
+### Verification and limits
+
+- A Windows mstsc session at 3840 × 2160 resumed after an extended minimize and later recovered H.264 on TCP after UDP frame acknowledgements stopped. A visible pause is still possible.
+- A loopback client verified bitmap delivery followed by a fresh AVC keyframe and acknowledgement in the same connection. Clients rejecting all three retries remain in bitmap mode.
+- TCP remains the default. Reliable UDP is opt-in with `CLAWRDP_RDP_UDP=1`. Actual frame rate depends on the client, content and network.
+
 ## [1.0.3] — 2026-12-28
 
 ### Added

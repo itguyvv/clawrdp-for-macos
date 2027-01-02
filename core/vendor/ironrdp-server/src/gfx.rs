@@ -29,6 +29,10 @@ pub type GfxServerHandle = Arc<Mutex<GraphicsPipelineServer>>;
 /// when EGFX frames are ready to be drained and sent.
 pub trait GfxServerFactory: ServerEventSender + Send {
     fn start_bitmap_recovery(&self) {}
+    /// Probe without replacing the currently visible bitmap producer.
+    fn build_probe(&mut self) -> Option<(GfxDvcBridge, GfxServerHandle)> { None }
+    /// Called outside the pipeline mutex after capabilities are available.
+    fn activate_probe(&mut self, _handle: GfxServerHandle) -> bool { false }
     fn set_transport_pressure(&self, _level: u8) {}
     fn refresh_desktop(&self) {}
 

@@ -447,7 +447,8 @@ enum TcpRecovery {
     Normal,
     Closing(std::time::Instant),
     Awaiting(u32, std::time::Instant),
-    Bitmap(u32),
+    Bitmap(Option<std::time::Instant>),
+    Probing(u32, std::time::Instant),
 }
 
 
@@ -539,7 +540,9 @@ pub struct RdpServer {
     #[cfg(feature = "egfx")]
     tcp_progress: Option<(u64, std::time::Instant)>,
     #[cfg(feature = "egfx")]
-    retired_tcp: Option<u32>,
+    retired_tcp: Vec<u32>,
+    #[cfg(feature = "egfx")]
+    probes: usize,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: Option<Credentials>,
@@ -671,6 +674,10 @@ mod udp_graphics_tests {
         fn set_sender(&mut self, _: mpsc::UnboundedSender<ServerEvent>) {}
     }
     impl GfxServerFactory for TestFactory {
+        fn build_probe(&mut self) -> Option<(GfxDvcBridge, crate::gfx::GfxServerHandle)> {
+            self.build_server_with_handle()
+        }
+        fn activate_probe(&mut self, _: crate::gfx::GfxServerHandle) -> bool { true }
         fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> { Box::new(TestPipeline) }
         fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, crate::gfx::GfxServerHandle)> {
             let handle = Arc::new(std::sync::Mutex::new(GraphicsPipelineServer::new(self.build_gfx_handler())));
@@ -861,13 +868,46 @@ mod udp_graphics_tests {
             server.udp_graphics_tick(&mut write, 1002).await.unwrap();
             server.tcp_progress.as_mut().unwrap().1 = expired;
             server.udp_graphics_tick(&mut write, 1002).await.unwrap();
-            assert_eq!(server.retired_tcp, Some(new_channel));
+            assert_eq!(server.retired_tcp, vec![new_channel]);
             assert!(matches!(server.recovery, TcpRecovery::Closing(_)));
             return;
         }
-        server.recovery = TcpRecovery::Awaiting(new_channel, std::time::Instant::now());
+        // mstsc closed the replacement immediately after negotiating caps.
+        use ironrdp_egfx::pdu::{GfxPdu, FrameAcknowledgePdu, QueueDepth, CapabilitiesV10Flags};
+        use dvc::DvcProcessor;
+        let caps = encode_vec(&GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(
+            &[GfxCapability::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE }]))).unwrap();
+        server.gfx_handle.as_ref().unwrap().lock().unwrap().process(new_channel, &caps).unwrap();
+        server.get_svc_processor::<dvc::DrdynvcServer>().unwrap()
+            .process(&encode_vec(&DrdynvcClientPdu::Close(dvc::pdu::ClosePdu::new(new_channel))).unwrap()).unwrap();
         server.udp_graphics_tick(&mut write, 1002).await.unwrap();
-        assert!(matches!(server.recovery, TcpRecovery::Bitmap(_)));
+        assert!(matches!(server.recovery, TcpRecovery::Bitmap(Some(_))));
+        assert!(server.handle_graphics_transport_pdu(&client_svc(&packet)));
+        server.recovery = TcpRecovery::Bitmap(Some(std::time::Instant::now()));
+        server.display_suppressed.store(true, Ordering::Relaxed);
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert_eq!(server.probes, 0);
+        server.display_suppressed.store(false, Ordering::Relaxed);
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        let DrdynvcServerPdu::Create(create) = decode(&read_tcp_dvc(&mut read).await).unwrap() else { panic!() };
+        let id = create.channel_id();
+        assert_ne!(id, new_channel);
+        server.get_svc_processor::<dvc::DrdynvcServer>().unwrap()
+            .process(&encode_vec(&DrdynvcClientPdu::Create(CreateResponsePdu::new(id, CreationStatus::OK))).unwrap()).unwrap();
+        server.gfx_handle.as_ref().unwrap().lock().unwrap().process(id, &caps).unwrap();
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert!(matches!(server.recovery, TcpRecovery::Awaiting(..)));
+        {
+            let mut gfx = server.gfx_handle.as_ref().unwrap().lock().unwrap();
+            let surface = gfx.create_surface(4, 4).unwrap();
+            let frame_id = gfx.send_uncompressed_frame(surface, &[0; 64], 4, 4, 0).unwrap();
+            let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+                frame_id, total_frames_decoded: 1, queue_depth: QueueDepth::Unavailable,
+            });
+            gfx.process(id, &encode_vec(&ack).unwrap()).unwrap();
+        }
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert!(matches!(server.recovery, TcpRecovery::Normal));
         assert!(server.handle_graphics_transport_pdu(&client_svc(&packet)));
     }
 }
@@ -925,7 +965,9 @@ impl RdpServer {
             #[cfg(feature = "egfx")]
             tcp_progress: None,
             #[cfg(feature = "egfx")]
-            retired_tcp: None,
+            retired_tcp: Vec::new(),
+            #[cfg(feature = "egfx")]
+            probes: 0,
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             creds: None,
@@ -1213,7 +1255,7 @@ impl RdpServer {
         // `set_display_suppressed_handle()`.
         self.display_suppressed.store(false, Ordering::Relaxed);
         #[cfg(feature = "egfx")]
-        { self.udp_graphics = None; self.recovery = TcpRecovery::Normal; self.first_wait = None; self.writing_graphics = false; self.tcp_progress = None; self.retired_tcp = None; }
+        { self.udp_graphics = None; self.recovery = TcpRecovery::Normal; self.first_wait = None; self.writing_graphics = false; self.tcp_progress = None; self.retired_tcp.clear(); self.probes = 0; }
 
         let framed = TokioFramed::new(stream);
 
@@ -1308,7 +1350,7 @@ impl RdpServer {
 
         let finalized = self.accept_finalize(framed, acceptor, peer_ip).await;
         #[cfg(feature = "egfx")]
-        { self.udp_graphics = None; self.recovery = TcpRecovery::Normal; self.first_wait = None; self.writing_graphics = false; self.tcp_progress = None; self.retired_tcp = None; }
+        { self.udp_graphics = None; self.recovery = TcpRecovery::Normal; self.first_wait = None; self.writing_graphics = false; self.tcp_progress = None; self.retired_tcp.clear(); self.probes = 0; }
         let framed = finalized?;
         debug!("Shutting down {}", shutdown_label);
         let (mut inner, _) = framed.into_inner();
@@ -1648,7 +1690,8 @@ impl RdpServer {
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { channel_id, messages } => {
-                        if matches!(self.recovery, TcpRecovery::Bitmap(_) | TcpRecovery::Closing(_)) { continue; }
+                        if matches!(self.recovery, TcpRecovery::Bitmap(_) | TcpRecovery::Probing(..) | TcpRecovery::Closing(_)) { continue; }
+                        if self.retired_tcp.contains(&channel_id) { continue; }
                         if let Some(udp) = &self.udp_graphics {
                             if self.egfx_channel() != Some(channel_id) {
                                 // The old channel can still have producer events queued. A new
@@ -1762,24 +1805,54 @@ impl RdpServer {
         let now = std::time::Instant::now();
         match self.recovery {
             TcpRecovery::Normal => {}
-            TcpRecovery::Bitmap(_) => return Ok(()),
-            TcpRecovery::Closing(deadline) => {
-                if now < deadline { return Ok(()); }
+            TcpRecovery::Bitmap(None) => return Ok(()),
+            TcpRecovery::Bitmap(Some(at)) | TcpRecovery::Closing(at) => {
+                if now < at || self.display_suppressed.load(Ordering::Relaxed) { return Ok(()); }
+                let probing = matches!(self.recovery, TcpRecovery::Bitmap(_));
+                let factory = self.gfx_factory.as_mut().context("missing graphics factory")?;
+                let (bridge, handle) = if probing {
+                    let Some(probe) = factory.build_probe() else {
+                        self.recovery = TcpRecovery::Bitmap(None);
+                        return Ok(());
+                    };
+                    self.probes += 1;
+                    probe
+                } else {
+                    factory.build_server_with_handle().context("cannot recreate EGFX bridge on TCP")?
+                };
                 let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
-                let (bridge, handle) = self.gfx_factory.as_ref().and_then(|factory| factory.build_server_with_handle())
-                    .context("cannot recreate EGFX bridge on TCP")?;
-                let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
-                let request = drdynvc.create_channel(bridge)?;
+                let request = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?.create_channel(bridge)?;
                 let raw = request.encode_unframed_pdu()?;
                 let dvc::pdu::DrdynvcServerPdu::Create(create) = decode(&raw)? else { bail!("expected EGFX CREATE") };
                 let id = create.channel_id();
                 self.gfx_handle = Some(handle);
-                self.recovery = TcpRecovery::Awaiting(id, now + Duration::from_secs(4));
+                let deadline = now + Duration::from_secs(4);
+                self.recovery = if probing { TcpRecovery::Probing(id, deadline) } else { TcpRecovery::Awaiting(id, deadline) };
                 writer.write_all(&server_encode_svc_messages(vec![request], static_id, user_channel_id)?).await?;
-                info!(id, "Requested replacement TCP EGFX channel");
+                info!(id, probing, attempt = self.probes, "Requested replacement TCP EGFX channel");
+                return Ok(());
+            }
+            TcpRecovery::Probing(id, deadline) => {
+                let handle = self.gfx_handle.clone().context("missing probe")?;
+                let (ready, closed) = {
+                    let gfx = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    (gfx.is_ready(), gfx.is_closed())
+                };
+                if !closed && self.display_suppressed.load(Ordering::Relaxed) {
+                    self.recovery = TcpRecovery::Probing(id, now + Duration::from_secs(4));
+                } else if ready && self.gfx_factory.as_mut().is_some_and(|f| f.activate_probe(handle)) {
+                    self.recovery = TcpRecovery::Awaiting(id, now + Duration::from_secs(4));
+                    info!(id, "TCP AVC negotiated, waiting for first desktop ACK");
+                } else if ready || closed || now >= deadline {
+                    return self.recover_bitmap(id, writer, user_channel_id).await;
+                }
                 return Ok(());
             }
             TcpRecovery::Awaiting(id, deadline) => {
+                if self.gfx_handle.as_ref().is_some_and(|h| h.lock().is_ok_and(|g| g.is_closed())) {
+                    warn!(id, "Peer closed replacement EGFX before desktop ACK");
+                    return self.recover_bitmap(id, writer, user_channel_id).await;
+                }
                 if self.display_suppressed.load(Ordering::Relaxed) {
                     self.recovery = TcpRecovery::Awaiting(id, now + Duration::from_secs(4));
                     return Ok(());
@@ -1797,15 +1870,23 @@ impl RdpServer {
                 return Ok(());
             }
         }
-        // An acknowledged replacement can subsequently wedge. Limit repairs
-        // to one per fallback, and never retire an idle or minimized decoder.
+        // A peer may also close after a successful handover.
+        if let Some(id) = self.gfx_handle.as_ref().and_then(|h| {
+            let gfx = h.lock().ok()?;
+            gfx.channel_id().filter(|_| gfx.is_closed())
+        }) {
+            if let Some(udp) = self.udp_graphics.as_mut() { udp.fallback(); }
+            return self.recover_bitmap(id, writer, user_channel_id).await;
+        }
+        // Monitor every replacement, including a successful bitmap upgrade.
+        // Allow one direct repair, then use the bounded probe schedule.
         if self.udp_graphics.as_ref().and_then(GraphicsTransport::retired_channel).is_some()
-            && self.retired_tcp.is_none()
+            || !self.retired_tcp.is_empty()
         {
             let waiting = self.gfx_handle.as_ref().and_then(|handle| {
                 let gfx = handle.lock().unwrap_or_else(|e| e.into_inner());
                 let (acked, suspended) = gfx.frame_ack_progress();
-                if suspended || acked == 0 || gfx.frames_in_flight() == 0 ||
+                if suspended || acked == 0 || gfx.frames_in_flight() == 0 || self.writing_graphics ||
                     self.display_suppressed.load(Ordering::Relaxed) { return None; }
                 Some((gfx.channel_id()?, acked))
             });
@@ -1814,8 +1895,11 @@ impl RdpServer {
                 if *old != count {
                     self.tcp_progress = Some((count, now));
                 } else if now.saturating_duration_since(*since) >= Duration::from_secs(4) {
-                    warn!(id, count, "Replacement TCP EGFX stopped acknowledging; rebuilding graphics once");
-                    self.retired_tcp = Some(id);
+                    warn!(id, count, "Replacement TCP EGFX stopped acknowledging");
+                    if !self.retired_tcp.is_empty() {
+                        return self.recover_bitmap(id, writer, user_channel_id).await;
+                    }
+                    self.retired_tcp.push(id);
                     return self.restart_graphics(id, writer, user_channel_id).await;
                 }
             } else {
@@ -1954,14 +2038,22 @@ impl RdpServer {
         if let Some(handle) = self.gfx_handle.take() {
             dvc::DvcProcessor::close(&mut GfxDvcBridge::new(handle), id);
         }
-        self.recovery = TcpRecovery::Bitmap(id);
+        let was_probing = matches!(self.recovery, TcpRecovery::Probing(..));
+        // Bound failed CREATEs on clients that only accept one DVC per session.
+        // Every attempt gets a fresh channel ID, surface and AVC keyframe.
+        let next = [2, 8, 30].get(self.probes).map(|&secs| std::time::Instant::now() + Duration::from_secs(secs));
+        self.recovery = TcpRecovery::Bitmap(next);
+        self.retired_tcp.push(id);
+        self.first_wait = None;
+        self.tcp_progress = None;
+        if let Some(factory) = &self.gfx_factory { factory.set_transport_pressure(0); }
         if let Some(udp) = &self.udp_graphics { udp.tunnel.retire_graphics(); }
         let dvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
         if let Some(close) = dvc.close_channel(id) {
             writer.write_all(&server_encode_svc_messages(vec![close], static_id, user_channel_id)?).await?;
         }
-        warn!(id, "No replacement desktop ACK; switching to TCP bitmap updates");
-        if let Some(factory) = &self.gfx_factory { factory.start_bitmap_recovery(); }
+        warn!(id, retry = next.is_some(), was_probing, "TCP bitmap recovery");
+        if !was_probing && let Some(factory) = &self.gfx_factory { factory.start_bitmap_recovery(); }
         Ok(())
     }
 
@@ -2530,16 +2622,13 @@ impl RdpServer {
             }
             return true;
         }
-        if let Some(id) = self.retired_tcp {
-            if matches!(decode::<dvc::pdu::DrdynvcClientPdu>(body),
-                Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) if data.channel_id() == id) { return true; }
-        }
-        if let TcpRecovery::Bitmap(id) = self.recovery {
-            match decode::<dvc::pdu::DrdynvcClientPdu>(body) {
-                Ok(dvc::pdu::DrdynvcClientPdu::Data(d)) if d.channel_id() == id => return true,
-                Ok(dvc::pdu::DrdynvcClientPdu::Create(c)) if c.channel_id() == id => return true,
-                _ => {}
-            }
+        if !self.retired_tcp.is_empty() {
+            let id = match decode::<dvc::pdu::DrdynvcClientPdu>(body) {
+                Ok(dvc::pdu::DrdynvcClientPdu::Data(d)) => Some(d.channel_id()),
+                Ok(dvc::pdu::DrdynvcClientPdu::Create(c)) => Some(c.channel_id()),
+                _ => None,
+            };
+            if id.is_some_and(|id| self.retired_tcp.contains(&id)) { return true; }
         }
         self.udp_graphics.as_ref().and_then(GraphicsTransport::retired_channel).is_some_and(|retired| {
             matches!(decode::<dvc::pdu::DrdynvcClientPdu>(body), Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) if data.channel_id() == retired)
@@ -2573,7 +2662,7 @@ impl RdpServer {
                 }
 
                 #[cfg(feature = "egfx")]
-                if (self.udp_graphics.is_some() || matches!(self.recovery, TcpRecovery::Bitmap(_)))
+                if (self.udp_graphics.is_some() || !self.retired_tcp.is_empty())
                     && self.get_channel_id_by_type::<dvc::DrdynvcServer>() == Some(data.channel_id)
                     && self.handle_graphics_transport_pdu(&data.user_data)
                 {

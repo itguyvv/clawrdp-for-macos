@@ -5,6 +5,7 @@
 //! atomic-only callbacks (see the lock-order note in `video.rs`).
 
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ironrdp_egfx::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
@@ -20,12 +21,13 @@ use tracing::{debug, info};
 use crate::video::VideoSession;
 
 pub struct GfxFactory {
+    probe: Option<Arc<AtomicBool>>,
     hub: Arc<VideoSession>,
 }
 
 impl GfxFactory {
     pub fn new(hub: Arc<VideoSession>) -> Self {
-        Self { hub }
+        Self { hub, probe: None }
     }
 }
 
@@ -42,8 +44,32 @@ impl GfxServerFactory for GfxFactory {
 
     fn start_bitmap_recovery(&self) { self.hub.start_bitmap(); }
 
+    fn build_probe(&mut self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        let active = Arc::new(AtomicBool::new(false));
+        self.probe = Some(Arc::clone(&active));
+        let handler = GfxHandler { hub: Arc::clone(&self.hub), active };
+        let server = Arc::new(Mutex::new(GraphicsPipelineServer::new(Box::new(handler))));
+        Some((GfxDvcBridge::new(Arc::clone(&server)), server))
+    }
+
+    fn activate_probe(&mut self, handle: GfxServerHandle) -> bool {
+        let Some(active) = self.probe.take() else { return false };
+        let avc = handle.lock().is_ok_and(|gfx| {
+            gfx.is_ready() && gfx.negotiated_capabilities().is_some_and(avc420_allowed)
+        });
+        if !avc { return false; }
+        // Serialized by the server loop. Never take the producer lock
+        // while holding the graphics mutex in a DVC callback.
+        self.hub.on_close();
+        self.hub.attach(handle);
+        active.store(true, Ordering::Release);
+        self.hub.on_ready(true);
+        true
+    }
+
     fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(GfxHandler {
+            active: Arc::new(AtomicBool::new(true)),
             hub: Arc::clone(&self.hub),
         })
     }
@@ -58,6 +84,7 @@ impl GfxServerFactory for GfxFactory {
 }
 
 struct GfxHandler {
+    active: Arc<AtomicBool>,
     hub: Arc<VideoSession>,
 }
 
@@ -126,12 +153,14 @@ impl GraphicsPipelineHandler for GfxHandler {
     }
 
     fn on_ready(&mut self, negotiated: &CapabilitySet) {
+        if !self.active.load(Ordering::Acquire) { return; }
         let avc = avc420_allowed(negotiated);
         info!(?negotiated, avc, "EGFX capabilities negotiated");
         self.hub.on_ready(avc);
     }
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, total_frames_decoded: u32) {
+        if !self.active.load(Ordering::Acquire) { return; }
         self.hub.ack_suspended.store(queue_depth == u32::MAX, std::sync::atomic::Ordering::Release);
         if frame_id < 3 || frame_id % 300 == 0 {
             info!(frame_id, queue_depth, total_frames_decoded, "Client EGFX decode report");
@@ -140,6 +169,7 @@ impl GraphicsPipelineHandler for GfxHandler {
     }
 
     fn on_close(&mut self) {
+        if !self.active.load(Ordering::Acquire) { return; }
         self.hub.on_close();
     }
 }
@@ -147,6 +177,32 @@ impl GraphicsPipelineHandler for GfxHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_probe_preserves_bitmap_until_avc_is_negotiated() {
+        use ironrdp_dvc::DvcProcessor;
+        use ironrdp_egfx::pdu::GfxPdu;
+        let hub = Arc::new(VideoSession::new(Arc::new(|_| {})));
+        hub.set_session_size(128, 64);
+        let _rx = hub.bitmap_output();
+        let mut factory = GfxFactory::new(Arc::clone(&hub));
+        factory.start_bitmap_recovery();
+        let (mut failed, _) = factory.build_probe().unwrap();
+        failed.start(5).unwrap();
+        failed.close(5);
+        assert!(hub.streaming() && hub.can_accept());
+        let (mut bridge, handle) = factory.build_probe().unwrap();
+        bridge.start(6).unwrap();
+        let caps = CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() }]);
+        bridge.process(6, &ironrdp_core::encode_vec(&GfxPdu::CapabilitiesAdvertise(caps)).unwrap()).unwrap();
+        assert!(hub.streaming() && hub.can_accept());
+        assert!(factory.activate_probe(handle));
+        failed.close(5);
+        assert!(hub.streaming());
+        assert!(matches!(hub.codec(), crate::video::VideoCodec::H264));
+        bridge.close(6);
+        assert!(!hub.streaming());
+    }
 
     /// IronRDP 0.3's negotiation (`negotiate_capabilities`, private there): our versions in
     /// priority order, first one the client also offers, flags intersected.

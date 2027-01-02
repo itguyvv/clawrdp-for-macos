@@ -26,7 +26,7 @@ targets:
       properties:
         CFBundleDisplayName: ClawRDP
         CFBundleShortVersionString: "1.0.4"
-        CFBundleVersion: "38"
+        CFBundleVersion: "39"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
         NSHumanReadableCopyright: "Copyright © 2026 ClawRDP contributors. Apache-2.0."

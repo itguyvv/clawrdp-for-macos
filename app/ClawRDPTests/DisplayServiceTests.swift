@@ -47,6 +47,16 @@ final class DisplayServiceTests: XCTestCase {
                        boundsOf: { CGRect(x: 0, y: 0, width: Double($0), height: 100) })
     }
 
+    func testBitmapRecoveryPreservesDisplayAndAudioSource() async {
+        let provider = FakeProvider()
+        let service = makeService(physical: [], provider: provider)
+        for fps in [60, 5, 60] {
+            _ = await service.prepare(width: 3840, height: 2160, scalePercent: 200, mode: .virtual,
+                                      frameRate: fps, bitmapRecovery: fps == 5)
+        }
+        XCTAssertEqual(provider.rates, [60])
+    }
+
     func testRefreshRateTracksConsumerAcrossSessions() async {
         let provider = FakeProvider()
         let service = makeService(physical: [], provider: provider)

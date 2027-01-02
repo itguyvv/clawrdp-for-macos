@@ -992,6 +992,11 @@ impl GraphicsPipelineServer {
         self.state == ServerState::Ready
     }
 
+    /// Distinguish a peer CLOSE from a slow capabilities handshake.
+    pub fn is_closed(&self) -> bool {
+        self.state == ServerState::Closed
+    }
+
     /// Get the negotiated capability set
     #[must_use]
     pub fn negotiated_capabilities(&self) -> Option<&CapabilitySet> {

@@ -139,12 +139,9 @@ impl GraphicsTransport {
     pub(crate) fn stalled(&mut self, now: Instant, acked: u64, pending: bool) -> bool {
         let active = matches!(self.phase, Phase::Udp { .. });
         let expired = self.watch.stalled(now, acked, active && pending);
-        // A stopped decoder AND severe transport pressure indicate a dead
-        // path earlier than the decoder-only deadline. Keep draining IDRs.
-        if !expired {
-            return self.tunnel.pressure() >= 2 && !self.tunnel.draining()
-                && self.watch.waiting.is_some_and(|(_, since)| now.saturating_duration_since(since) >= Duration::from_millis(950));
-        }
+        // Loss already reduces encoder demand and datagram credit. A
+        // retransmission episode alone is not evidence of decoder failure.
+        if !expired { return false; }
         // Large IDRs can span many congestion windows. Do not declare a
         // decoder stall while the transport is still retiring datagrams.
         !self.tunnel.draining() || self.watch.waiting.is_some_and(|(_, since)|

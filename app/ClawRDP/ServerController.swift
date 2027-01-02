@@ -396,7 +396,8 @@ extension ServerController {
             guard let server else { return }
             let displayRate = server.videoCodec == .raw ? min(frameRate, VideoSession.rawMaxFrameRate) : maxFrameRate
             guard let target = await displays.prepare(width: width, height: height,
-                                                      scalePercent: scalePercent, mode: mode, frameRate: displayRate) else {
+                                                      scalePercent: scalePercent, mode: mode, frameRate: displayRate,
+                                                      bitmapRecovery: server.videoStats.bitmap != 0) else {
                 lastNotice = "No display available to share"
                 return
             }

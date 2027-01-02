@@ -106,6 +106,8 @@ pub type ClearTile = (ExclusiveRectangle, Vec<u8>);
 /// What the EGFX side of the client observed. Cheap to clone; shared with the channel.
 #[derive(Clone, Default)]
 pub struct EgfxRecorder {
+    /// Accept replacement DVCs on the same connection for recovery tests.
+    pub reopen: bool,
     /// The first few AVC420 bitstreams received (Annex-B bytes as sent by the server).
     pub bitstreams: Arc<Mutex<Vec<Vec<u8>>>>,
     pub bytes: Arc<AtomicU64>,
@@ -137,6 +139,16 @@ impl EgfxRecorder {
 }
 
 struct RecordingHandler(EgfxRecorder);
+
+impl ironrdp_dvc::DvcChannelListener for EgfxRecorder {
+    fn channel_name(&self) -> &str { ironrdp_egfx::CHANNEL_NAME }
+    fn create(&mut self, _: u32) -> Option<Box<dyn ironrdp_dvc::DvcProcessor>> {
+        Some(Box::new(GraphicsPipelineClient::new(
+            Box::new(RecordingHandler(self.clone())),
+            Some(Box::new(RecordingDecoder(self.clone()))),
+        )))
+    }
+}
 
 impl GraphicsPipelineHandler for RecordingHandler {
     fn capabilities(&self) -> Vec<CapabilitySet> {
@@ -322,16 +334,19 @@ pub async fn connect_with_channels(
     let mut framed = ironrdp_tokio::TokioFramed::new(tcp);
     let mut connector = ClientConnector::new(config, client_addr);
     if let Some(recorder) = egfx {
-        let gfx = GraphicsPipelineClient::new(
-            Box::new(RecordingHandler(recorder.clone())),
-            Some(Box::new(RecordingDecoder(recorder.clone()))),
-        );
+        let channels = DrdynvcClient::new();
+        let channels = if recorder.reopen {
+            channels.with_listener(recorder.clone())
+        } else {
+            channels.with_dynamic_channel(GraphicsPipelineClient::new(
+                Box::new(RecordingHandler(recorder.clone())),
+                Some(Box::new(RecordingDecoder(recorder.clone()))),
+            ))
+        };
         // Display Control too, so tests can request resizes (ActiveStage::encode_resize).
         let display_control = DisplayControlClient::new(|_| Ok(Vec::new()));
         connector.attach_static_channel(
-            DrdynvcClient::new()
-                .with_dynamic_channel(gfx)
-                .with_dynamic_channel(display_control),
+            channels.with_dynamic_channel(display_control),
         );
     }
 

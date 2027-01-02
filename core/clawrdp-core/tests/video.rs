@@ -174,13 +174,15 @@ async fn missing_first_ack_recovers_pixels_and_reconnects() {
     let server = server::start(config, Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
     let video = Arc::clone(server.video());
     for attempt in 0..3 {
-        let recorder = client::EgfxRecorder::default();
+        let recorder = client::EgfxRecorder { reopen: true, ..Default::default() };
         let (result, mut stream, _) = client::connect(server.local_addr(), USER, PASSWORD, 800, 600, Some(&recorder))
             .await.unwrap();
         let mut stage = client::active_stage(result);
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 800, 600);
         let mut idr = false;
         let mut bitmap = false;
+        let mut pixels_seen = false;
+        let mut upgraded = false;
         tokio::time::timeout(Duration::from_secs(14), async {
             loop {
                 if video.can_accept() && !idr {
@@ -189,6 +191,16 @@ async fn missing_first_ack_recovers_pixels_and_reconnects() {
                     assert_eq!(video.submit_h264(FAKE_P, false, 800, 600), SubmitResult::NeedKeyframe);
                     assert_eq!(video.submit_h264(FAKE_IDR, true, 800, 600), SubmitResult::Sent);
                     idr = true;
+                }
+                if pixels_seen && !upgraded && video.stats().bitmap == 0 && video.can_accept() {
+                    assert_eq!(video.submit_h264(FAKE_P, false, 800, 600), SubmitResult::NeedKeyframe);
+                    assert_eq!(video.submit_h264(FAKE_IDR, true, 800, 600), SubmitResult::Sent);
+                    upgraded = true;
+                }
+                if upgraded && video.stats().frames_acked > 0 {
+                    assert_eq!(recorder.frame_count(), 2);
+                    assert_eq!(recorder.bitstreams.lock().unwrap()[1], FAKE_IDR);
+                    break;
                 }
                 if attempt > 0 && video.stats().frames_acked > 0 {
                     assert_eq!(recorder.frame_count(), 1);
@@ -204,10 +216,10 @@ async fn missing_first_ack_recovers_pixels_and_reconnects() {
                 let (action, payload) = pdu.unwrap();
                 for out in stage.process(&mut image, action, &payload).unwrap() {
                     match out {
-                        ActiveStageOutput::ResponseFrame(frame) if attempt != 0 || !idr => stream.write_all(&frame).await.unwrap(),
+                        ActiveStageOutput::ResponseFrame(frame) if attempt != 0 || !idr || bitmap => stream.write_all(&frame).await.unwrap(),
                         ActiveStageOutput::GraphicsUpdate(_) if bitmap => {
                             let i = 550 * image.stride() + 700 * 4;
-                            if image.data()[i..i + 3].iter().all(|v| v.abs_diff(73) <= 3) { return; }
+                            if image.data()[i..i + 3].iter().all(|v| v.abs_diff(73) <= 3) { pixels_seen = true; }
                         }
                         ActiveStageOutput::Terminate(reason) => panic!("{reason:?}"),
                         _ => {}

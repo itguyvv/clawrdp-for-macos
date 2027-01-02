@@ -61,7 +61,8 @@ final class DisplayService {
 
     /// Returns the display to capture for a `width`×`height` session, creating or resizing the
     /// virtual display as needed.
-    func prepare(width: Int, height: Int, scalePercent: Int?, mode: DisplayMode, frameRate: Int = 60) async -> DisplayTarget? {
+    func prepare(width: Int, height: Int, scalePercent: Int?, mode: DisplayMode, frameRate: Int = 60,
+                 bitmapRecovery: Bool = false) async -> DisplayTarget? {
         let physical = physicalDisplays()
         // .automatic always prefers the virtual display: per-client resolution is
         // the product's core behavior, regardless of whether a physical monitor is
@@ -77,7 +78,9 @@ final class DisplayService {
             // The requested rate is the session ceiling. Only our automatic
             // video path may tune the active rate within this ceiling.
             let rate = frameRate <= 30 ? 30 : 60
-            if virtualRate != rate { release() }
+            // Keep the existing display and audio source during bitmap rescue.
+            // Capture pacing can run below the display ceiling.
+            if !bitmapRecovery && virtualRate != rate { release() }
             if let existing = virtualDisplay {
                 if await existing.resize(widthPixels: width, heightPixels: height, hiDPI: hiDPI) {
                     return target(for: existing)
