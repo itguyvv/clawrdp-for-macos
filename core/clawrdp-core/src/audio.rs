@@ -175,7 +175,9 @@ impl BlockClock {
             || self.samples.iter().rev().take(5).filter(|&&ms| ms > 100).count() >= 2 { return 0; }
         v.sort_unstable();
         let mid = v[v.len()/2];
-        if v[3*v.len()/4] - v[v.len()/4] > 50 || mid > 650 { return 0; }
+        // Keep stable late reports distinct from missing feedback. The
+        // presentation clock decides whether to track or coast.
+        if v[3*v.len()/4] - v[v.len()/4] > 50 { return 0; }
         mid
     }
 
@@ -555,4 +557,21 @@ fn sync_rejects_first_echo_and_expired_or_unstable_feedback() {
     for b in 10..18 { c.confirm(b, 164, now + Duration::from_millis(178)); }
     c.last = Some(now + Duration::from_millis(178));
     assert_eq!(c.sync_estimate(now + Duration::from_millis(179)), 0);
+}
+
+#[test]
+fn late_consistent_reports_are_distinct_from_missing_feedback() {
+    use std::time::Duration;
+    let mut clock = BlockClock::default();
+    let t = Instant::now();
+    for i in 0..60u8 {
+        let now = t + Duration::from_millis(u64::from(i) * 20);
+        clock.built(i, 100, now);
+        clock.confirm(i, 100, now + Duration::from_millis(4));
+        if i >= 40 {
+            clock.confirm(i - 40, 897, now + Duration::from_millis(5));
+        }
+    }
+    assert_eq!(clock.sync_estimate(t + Duration::from_millis(1200)), 801);
+    assert_eq!(clock.sync_estimate(t + Duration::from_millis(1700)), 0);
 }

@@ -65,3 +65,30 @@ extension MediaClockTests {
                                     residence: 0.32, ack: 0.5, eligible: true), 0)
     }
 }
+
+extension MediaClockTests {
+    func testLateFeedbackDoesNotCollapseOrInflateLearnedTimeline() {
+        var clock = PresentationClock()
+        func tick(_ frame: Int, _ report: Double, interactive: Bool = false) -> Double {
+            clock.update(now: Double(frame) / 30, audioAge: 0.05, videoAge: 0.03,
+                         residence: report, ack: 0.025, eligible: !interactive)
+        }
+        for i in 0..<60 { XCTAssertEqual(tick(i, 0.82), 0) }
+        for i in 60..<180 { _ = tick(i, 0.33) }
+        let stable = clock.offset
+        XCTAssertTrue(abs(stable - 0.325) < 0.015)
+        for i in 180..<186 { XCTAssertEqual(tick(i, 0), stable) }
+        for i in 186..<1200 { XCTAssertEqual(tick(i, 0.82), stable) }
+        XCTAssertEqual(clock.state, "holdover")
+        for i in 1200..<1290 {
+            let previous = clock.offset
+            let current = tick(i, 0)
+            XCTAssertTrue(previous - current < 0.007 && current <= previous)
+        }
+        XCTAssertEqual(clock.offset, 0)
+        for i in 1290..<1380 { _ = tick(i, 0.33) }
+        XCTAssertTrue(clock.offset > 0.3)
+        XCTAssertEqual(tick(1380, 0.33, interactive: true), 0)
+        XCTAssertEqual(tick(1381, 0.82), 0)
+    }
+}
