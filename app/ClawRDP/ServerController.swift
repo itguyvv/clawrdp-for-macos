@@ -72,7 +72,8 @@ final class ServerController: ObservableObject {
     private var blackCaptureSeconds = 0
     private var slowAckSeconds = 0
     private var fastAckSeconds = 0
-    private var lastCoreDroppedForGov: UInt64 = 0
+    private var lastGovernorAck: UInt64 = 0
+    private var sessionGeneration = 0
     private let overlayFlag = AtomicFlag()
     private let input: InputPipeline
     private var cursor: CursorPublisher?
@@ -266,6 +267,7 @@ final class ServerController: ObservableObject {
     }
 
     private func beginSession(peer ip: String) {
+        sessionGeneration &+= 1
         status = .connected(peer: ip)
         session = SessionInfo(peer: ip, since: Date())
         lastNotice = nil
@@ -280,6 +282,7 @@ final class ServerController: ObservableObject {
     }
 
     private func endSession() {
+        sessionGeneration &+= 1
         media?.stop()
         media = nil
         stopInput()
@@ -346,11 +349,6 @@ final class ServerController: ObservableObject {
         // fights the user's physical mouse whenever the session is scaled in the
         // client window — a positive feedback loop that drifts the cursor to the
         // top-left corner and makes the mouse unusable (observed 2026-12-27).
-        // Input activity predicts an on-screen change: boost the frame rate now, so
-        // the captured feedback of this very interaction is at 60 fps, not 30.
-        input.inputActivityHandler = { [weak self] in
-            self?.video?.noteInputActivity()
-        }
     }
 
     private func stopInput() {
@@ -385,16 +383,24 @@ extension ServerController {
         }
         let mode = settings.displayMode
         let frameRate = settings.frameRate
-        let maxFrameRate = settings.frameRateCeiling
+        let automatic = settings.maxFrameRate == 0
+        let maxFrameRate = CaptureDemand.ceiling(width: width, height: height,
+                                                 automatic: automatic,
+                                                 limit: settings.frameRateCeiling)
         let bitRateFactor = settings.quality.bitRateFactor
+        let generation = sessionGeneration
         enqueueVideo { [self] in
+            guard generation == sessionGeneration else { return }
             await stopCurrentVideo()
+            guard generation == sessionGeneration else { return }
             guard let server else { return }
+            let displayRate = server.videoCodec == .raw ? min(frameRate, VideoSession.rawMaxFrameRate) : maxFrameRate
             guard let target = await displays.prepare(width: width, height: height,
-                                                      scalePercent: scalePercent, mode: mode) else {
+                                                      scalePercent: scalePercent, mode: mode, frameRate: displayRate) else {
                 lastNotice = "No display available to share"
                 return
             }
+            guard generation == sessionGeneration else { return }
             input.setSession(width: width, height: height, displayBounds: target.bounds)
             // Audio can only capture reliably once the session display exists: creating or
             // resizing the virtual display reconfigures the display topology and stops any
@@ -403,22 +409,34 @@ extension ServerController {
             let flag = overlayFlag
             let video = VideoSession(server: server, width: width, height: height, target: target,
                                      frameRate: frameRate, maxFrameRate: maxFrameRate,
-                                     bitRateFactor: bitRateFactor) { flag.get() }
+                                     automaticCapture: automatic, bitRateFactor: bitRateFactor) { flag.get() }
             self.video = video
+            input.setActivityHandler { [weak video] event in
+                switch event {
+                case .wheel: video?.noteInputActivity(scroll: true)
+                case .key, .unicode, .button: video?.noteInputActivity(interactive: true)
+                default: video?.noteInputActivity()
+                }
+            }
             lastCounters = .init()
             lastCoreDropped = server.videoStats.frames_dropped
             quietStatsSeconds = 0
             blackCaptureSeconds = 0
             slowAckSeconds = 0
             fastAckSeconds = 0
+            lastGovernorAck = 0
             do {
                 try await video.start()
+                guard generation == sessionGeneration else {
+                    await stopCurrentVideo()
+                    return
+                }
                 displayDescription = "\(target.isVirtual ? "Virtual" : "Physical") display \(width)×\(height)"
                 session?.resolution = "\(width)×\(height)"
                 log.info("Video \(width)x\(height)@\(video.frameRate)-\(video.maxFrameRate) on \(target.displayID) virtual=\(target.isVirtual)")
             } catch {
                 log.error("Video start failed: \(error.localizedDescription, privacy: .public)")
-                if self.video === video { self.video = nil }
+                if self.video === video { input.setActivityHandler(nil); self.video = nil }
                 lastNotice = "Video failed: \(error.localizedDescription)"
                 return
             }
@@ -453,6 +471,7 @@ extension ServerController {
         statsTimer = nil
         videoStatus = nil
         guard let video else { return }
+        input.setActivityHandler(nil)
         self.video = nil
         await video.stop()
     }
@@ -473,16 +492,32 @@ extension ServerController {
         // problem — say so loudly so a remote "black screen" report can be traced.
         if let core = server?.videoStats {
             // Frames the core refused (e.g. waiting for a keyframe) are drops too.
-            let coreDropped = Int(core.frames_dropped &- lastCoreDropped)
+            let coreDropped = Int(core.frames_dropped - min(core.frames_dropped, lastCoreDropped))
             lastCoreDropped = core.frames_dropped
+            let fresh = core.frames_acked != lastGovernorAck
+            lastGovernorAck = core.frames_acked
+            if video.isRaw {
+                // A static desktop can keep reporting the same stale latency indefinitely.
+                if coreDropped + skipped >= 5 || (fresh && core.ack_latency_us > 120_000) {
+                    slowAckSeconds += 1
+                    fastAckSeconds = 0
+                    if slowAckSeconds == 3 { _ = video.setRawFrameRate(15) }
+                } else if fresh {
+                    slowAckSeconds = 0
+                    fastAckSeconds += 1
+                    if fastAckSeconds == 5 { _ = video.setRawFrameRate(30) }
+                }
+            }
             let sample = AdaptiveBitrate.Sample(skippedFrames: skipped + coreDropped,
                                                 framesInFlight: Int(core.frames_in_flight),
                                                 ackLatencyMs: Double(core.ack_latency_us) / 1000,
-                                                framesSent: encoded)
+                                                framesSent: encoded, progressed: fresh,
+                                                pressure: Int(core.pressure), audioActive: core.audio_active != 0)
             if let (rate, congested) = video.adapt(sample) {
                 text += String(format: " · rtt %.0f ms · target %.1f Mbit/s%@", sample.ackLatencyMs,
                                Double(rate) / 1_000_000, congested ? " (congested)" : "")
             }
+            text += " · link=\(core.pressure) sound=\(core.audio_active) bitmap=\(core.bitmap)"
             // Core-side pipeline state — the ground truth for smoothness diagnosis.
             text += String(format: " · inflight %d · ack %.0f ms · cdrop %d · cap %@",
                            Int(core.frames_in_flight), sample.ackLatencyMs, coreDropped,
@@ -491,6 +526,7 @@ extension ServerController {
                 text += " · \(video.activeFrameRate) fps"
             }
         }
+        if video.capturePaused { text = "Video paused by client" }
         videoStatus = text
         video.setOverlayText(text)
         // Session diagnostics: log a line every 5 s (and on the first second without encoded
@@ -510,41 +546,20 @@ extension ServerController {
             blackCaptureSeconds = 0
         }
         let lumaInt = Int(luma)
-        // Raw path client-speed governor: the near-lossless frames are decoded in software by
-        // the client, so match the send rate to how fast it actually acks. Slow acks (client
-        // decode lag) throttle capture to 15 fps; sustained fast acks restore 30 fps.
-        // Raw-path client-speed governor. The previous rule dropped capture to 15 fps
-        // whenever ack latency exceeded 120 ms — but ack latency is mostly pipeline
-        // depth (decode + present + vsync of a software-decoded client), so desktop
-        // clients were pinned at 15 fps permanently, which IS the "choppy" look. Only
-        // throttle when frames are actually being refused/dropped (pipeline overflowing
-        // at the sized in-flight cap = the client genuinely falling behind).
-        // Measured on a real mstsc session at Retina resolution (2026-12-27): without this
-        // throttle the raw path ran at 2–14 fps with 29 Mbit/s bursts and constant skips —
-        // the client's software decoder cannot keep up with near-lossless full-screen tiles,
-        // and pointer updates queue behind the giant frames (cursor jumping). Ack latency
-        // > 120 ms is a reliable signal of that; drop to 15 fps, restore when it clears.
-        if video.isRaw, let server {
-            let rttMs = Double(server.videoStats.ack_latency_us) / 1000
-            let coreDropped = Int(server.videoStats.frames_dropped &- lastCoreDroppedForGov)
-            lastCoreDroppedForGov = server.videoStats.frames_dropped
-            let overloaded = rttMs > 120 || (coreDropped + skipped) >= 5
-            if overloaded {
-                slowAckSeconds += 1
-                fastAckSeconds = 0
-                if slowAckSeconds == 3 { _ = video.setRawFrameRate(15) }
-            } else if rttMs > 0.1 {
-                slowAckSeconds = 0
-                fastAckSeconds += 1
-                if fastAckSeconds == 5, video.activeRawFrameRate == 15 { _ = video.setRawFrameRate(30) }
-            }
-        }
         guard quietStatsSeconds <= 1 || quietStatsSeconds.isMultiple(of: 5) else { return }
         let capture = video.captureStats().map {
             "complete=\($0.complete) idle=\($0.idle) other=\($0.otherStatus)"
                 + " invalid=\($0.invalid) noStatus=\($0.noStatus) noImage=\($0.noImage)"
         } ?? "stream unavailable"
-        let pipeline = "handled=\(now.capturedFrames) encodeRequests=\(now.encodeRequests) encoded=\(now.encodedFrames)"
+        var pipeline = "paused=\(video.capturePaused) handled=\(now.capturedFrames) encodeRequests=\(now.encodeRequests) encoded=\(now.encodedFrames)"
+        if video.isRaw {
+            pipeline += " hinted=\(now.hinted) audits=\(now.audits) missed=\(now.missed) scanned=\(now.scanned)"
+            pipeline += " changed=\(now.changed) copied=\(now.copied) unchanged=\(now.unchanged)"
+            pipeline += " partial=\(now.partialScans) recovering=\(now.recovering) recoveries=\(now.recoveries)"
+            pipeline += " sent=\(now.encodedFrames - now.unchanged) merged=\(now.coalesced)"
+        } else {
+            pipeline += " merged=\(now.coalesced) paced=\(now.paced) captureHz=\(video.currentCaptureRate) pictureQP=\(now.pictureQP) scrollSent=\(now.scrollSent) vtDrops=\(now.encoderDrops) keyframes=\(now.keyframes) submitCap=\(video.activeFrameRate)"
+        }
         log.notice("Video stats quiet=\(self.quietStatsSeconds, privacy: .public)s luma=\(lumaInt, privacy: .public): \(text, privacy: .public) · capture totals \(capture, privacy: .public) · \(pipeline, privacy: .public)")
     }
 }

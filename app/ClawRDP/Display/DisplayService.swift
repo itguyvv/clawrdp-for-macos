@@ -36,6 +36,7 @@ final class DisplayService {
     private let provider: VirtualDisplayProvider
     private let physicalDisplays: () -> [CGDirectDisplayID]
     private let boundsOf: (CGDirectDisplayID) -> CGRect
+    private var virtualRate = 60
     private(set) var virtualDisplay: VirtualDisplay?
     private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "display")
 
@@ -60,7 +61,7 @@ final class DisplayService {
 
     /// Returns the display to capture for a `width`×`height` session, creating or resizing the
     /// virtual display as needed.
-    func prepare(width: Int, height: Int, scalePercent: Int?, mode: DisplayMode) async -> DisplayTarget? {
+    func prepare(width: Int, height: Int, scalePercent: Int?, mode: DisplayMode, frameRate: Int = 60) async -> DisplayTarget? {
         let physical = physicalDisplays()
         // .automatic always prefers the virtual display: per-client resolution is
         // the product's core behavior, regardless of whether a physical monitor is
@@ -73,6 +74,10 @@ final class DisplayService {
         }
         if useVirtual, provider.isAvailable {
             let hiDPI = Self.wantsHiDPI(width: width, height: height, scalePercent: scalePercent)
+            // Avoid composing at 60 Hz for a 30 fps consumer. Never change modes
+            // in response to transient motion, input or congestion.
+            let rate = frameRate <= 30 ? 30 : 60
+            if virtualRate != rate { release() }
             if let existing = virtualDisplay {
                 if await existing.resize(widthPixels: width, heightPixels: height, hiDPI: hiDPI) {
                     return target(for: existing)
@@ -80,7 +85,17 @@ final class DisplayService {
                 release()  // couldn't resize in place: recreate below
             }
             do {
-                let display = try await provider.create(widthPixels: width, heightPixels: height, hiDPI: hiDPI)
+                let display: VirtualDisplay
+                do {
+                    display = try await provider.create(widthPixels: width, heightPixels: height,
+                                                        hiDPI: hiDPI, refreshRate: rate)
+                    virtualRate = rate
+                } catch where rate == 30 && !Task.isCancelled {
+                    log.notice("30 Hz unavailable, retrying virtual display at 60 Hz")
+                    display = try await provider.create(widthPixels: width, heightPixels: height,
+                                                        hiDPI: hiDPI, refreshRate: 60)
+                    virtualRate = 60
+                }
                 virtualDisplay = display
                 return target(for: display)
             } catch {

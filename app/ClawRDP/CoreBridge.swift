@@ -220,23 +220,35 @@ final class RdpServer: @unchecked Sendable {
 
     /// Hands one raw BGRA frame (top-down rows, `stride` bytes apart; the top-left
     /// `width`×`height` pixels are read before returning) to the core. Thread-safe.
-    func submitBGRA(_ base: UnsafeRawPointer, length: Int, width: Int, height: Int, stride: Int) -> SubmitResult {
+    func submitBGRA(_ base: UnsafeRawPointer, length: Int, width: Int, height: Int, stride: Int,
+                    mask: [UInt8], audit: Bool, stats: inout CtRawStats) -> SubmitResult {
         lock.lock()
         defer { lock.unlock() }
         guard let handle else { return .notReady }
-        let result = ct_server_submit_bgra(handle, base.assumingMemoryBound(to: UInt8.self), length,
-                                           UInt16(clamping: width), UInt16(clamping: height), stride)
+        let result = mask.withUnsafeBufferPointer { hints in
+            ct_server_submit_damage(handle, base.assumingMemoryBound(to: UInt8.self), length,
+                                    UInt16(clamping: width), UInt16(clamping: height), stride,
+                                    hints.baseAddress, hints.count, audit, &stats)
+        }
         return result == CT_SUBMIT_RESULT_SENT ? .sent : .notReady
+    }
+
+    let mediaClock = MediaClock()
+    var audioFeedback: Double {
+        lock.withLock {
+            guard let handle else { return 0 }
+            return Double(ct_server_audio_feedback_ms(handle)) / 1000
+        }
     }
 
     /// Interleaved 16-bit PCM in the negotiated format. Thread-safe.
     @discardableResult
-    func submitAudio(_ pcm: Data) -> Bool {
+    func submitAudio(_ pcm: Data, pts: UInt32) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard let handle else { return false }
         return pcm.withUnsafeBytes { bytes in
-            ct_server_submit_audio(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+            ct_server_submit_audio_pts(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, pts)
         }
     }
 
@@ -276,6 +288,14 @@ final class RdpServer: @unchecked Sendable {
         return ct_server_set_pointer_position(handle, UInt16(clamping: x), UInt16(clamping: y))
     }
 
+
+    var outputSuppressed: Bool {
+        lock.withLock { handle.map { ct_server_output_suppressed($0) } ?? false }
+    }
+
+    func requestRepaint() {
+        lock.withLock { if let handle { ct_server_request_repaint(handle) } }
+    }
 
     /// False while there's no graphics session or the client is behind (skip encoding).
     var canAcceptVideo: Bool {

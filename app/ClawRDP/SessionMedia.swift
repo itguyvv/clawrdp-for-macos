@@ -4,7 +4,7 @@
 // Audio is tied to the session's display. Creating or resizing ClawRDP's virtual display
 // reconfigures the display topology and makes ScreenCaptureKit stop an audio stream started
 // before (or during) that reconfiguration. So audio starts after the video pipeline reports
-// the prepared display, restarts whenever that display is prepared again, and is recreated
+// the prepared display, follows display ID changes, and is recreated
 // automatically if ScreenCaptureKit stops it.
 
 import CoreGraphics
@@ -68,6 +68,9 @@ final class SessionMedia {
     /// the display for this session. Audio captures that display and is restarted after the
     /// topology change settles (ScreenCaptureKit may have just stopped the old stream).
     func displayPrepared(displayID: CGDirectDisplayID) {
+        // A graphics-only UDP/TCP handoff can report the same display.
+        // Keep the live sound stream; its delegate handles topology failures.
+        if audioDisplayID == displayID, audio != nil { return }
         audioDisplayID = displayID
         guard audioFormat != nil else { return }
         restartAudio(afterMilliseconds: 150)
@@ -85,6 +88,8 @@ final class SessionMedia {
             return
         }
         audioFormat = (rate: rate, channels: channels)
+        // RDPSND may negotiate while the temporary display is disappearing.
+        guard audioDisplayID != nil else { return }
         restartAudio()
     }
 
@@ -118,7 +123,8 @@ final class SessionMedia {
             let attemptID = audioAttempt
             let capture = AudioCapture(
                 sampleRate: rate, channels: channels, displayID: audioDisplayID,
-                onPCM: { server.submitAudio($0) },
+                clock: server.mediaClock, feedback: { server.audioFeedback },
+                onPCM: { server.submitAudio($0, pts: $1) },
                 onStop: { [weak self] error in
                     Task { @MainActor in
                         self?.audioStopped(generation: generation, attempt: attemptID, error: error)

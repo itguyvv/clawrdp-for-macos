@@ -156,3 +156,66 @@ async fn submitted_h264_reaches_an_egfx_client() {
     );
     server.stop();
 }
+
+/// A client that opens EGFX but never acknowledges its first frame must
+/// receive real pixels over legacy TCP, then be able to negotiate EGFX anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_first_ack_recovers_pixels_and_reconnects() {
+    use ironrdp_async::FramedWrite as _;
+    use ironrdp_graphics::image_processing::PixelFormat;
+    use ironrdp_session::{ActiveStageOutput, image::DecodedImage};
+    let config = ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        username: USER.to_owned(),
+        password: PASSWORD.to_owned(),
+        identity: TlsIdentity::generate("fallback.local").unwrap(),
+        policy: clawrdp_core::access::AccessPolicy::lan_only(),
+    };
+    let server = server::start(config, Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+    let video = Arc::clone(server.video());
+    for attempt in 0..3 {
+        let recorder = client::EgfxRecorder::default();
+        let (result, mut stream, _) = client::connect(server.local_addr(), USER, PASSWORD, 800, 600, Some(&recorder))
+            .await.unwrap();
+        let mut stage = client::active_stage(result);
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 800, 600);
+        let mut idr = false;
+        let mut bitmap = false;
+        tokio::time::timeout(Duration::from_secs(14), async {
+            loop {
+                if video.can_accept() && !idr {
+                    assert_eq!(video.stats().bitmap, 0);
+                    assert_eq!(video.stats().frames_acked, 0);
+                    assert_eq!(video.submit_h264(FAKE_P, false, 800, 600), SubmitResult::NeedKeyframe);
+                    assert_eq!(video.submit_h264(FAKE_IDR, true, 800, 600), SubmitResult::Sent);
+                    idr = true;
+                }
+                if attempt > 0 && video.stats().frames_acked > 0 {
+                    assert_eq!(recorder.frame_count(), 1);
+                    assert_eq!(*recorder.reset_size.lock().unwrap(), Some((800, 600)));
+                    break;
+                }
+                if video.stats().bitmap == 1 && !bitmap {
+                    assert_eq!(attempt, 0);
+                    assert_eq!(video.submit_bgra(&vec![73; 800 * 600 * 4], 800, 600, 3200), SubmitResult::Sent);
+                    bitmap = true;
+                }
+                let Ok(pdu) = tokio::time::timeout(Duration::from_millis(50), stream.read_pdu()).await else { continue };
+                let (action, payload) = pdu.unwrap();
+                for out in stage.process(&mut image, action, &payload).unwrap() {
+                    match out {
+                        ActiveStageOutput::ResponseFrame(frame) if attempt != 0 || !idr => stream.write_all(&frame).await.unwrap(),
+                        ActiveStageOutput::GraphicsUpdate(_) if bitmap => {
+                            let i = 550 * image.stride() + 700 * 4;
+                            if image.data()[i..i + 3].iter().all(|v| v.abs_diff(73) <= 3) { return; }
+                        }
+                        ActiveStageOutput::Terminate(reason) => panic!("{reason:?}"),
+                        _ => {}
+                    }
+                }
+            }
+        }).await.expect("desktop recovery deadline");
+        drop(stream);
+    }
+    server.stop();
+}

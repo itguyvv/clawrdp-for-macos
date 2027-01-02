@@ -63,6 +63,26 @@ final class H264EncoderTests: XCTestCase {
         return try H264Encoder(settings: settings) { sink.append($0) }
     }
 
+    // An extremely low requested bitrate must not starve the reference
+    // chain. This exercises the real per-frame path across IDRs.
+    func testDesktopQPDoesNotDropScrollFrames() throws {
+        let sink = FrameSink()
+        let settings = H264Encoder.Settings(width: 1280, height: 720, frameRate: 30,
+                                            averageBitRate: 500_000, requireHardware: false,
+                                            lowLatencyRateControl: true)
+        let encoder = try H264Encoder(settings: settings) { sink.append($0) }
+        try XCTSkipUnless(encoder.desktopQP != nil, "per-frame QP unavailable")
+        let buffers = (0..<5).map { SyntheticFrames.make(width: 1280, height: 720, index: $0) }
+        for i in 0..<30 {
+            encoder.encode(buffers[i % buffers.count], presentationTime: CMTime(value: Int64(i), timescale: 30),
+                           forceKeyframe: i.isMultiple(of: 15))
+            Thread.sleep(forTimeInterval: 1.0 / 30)
+        }
+        encoder.flush()
+        XCTAssertEqual(sink.all.count, 30)
+        XCTAssertTrue(sink.all.filter { $0.isKeyframe }.count >= 2)
+    }
+
     func testAlignment() {
         XCTAssertEqual(H264Encoder.Settings.aligned(1512), 1520)
         XCTAssertEqual(H264Encoder.Settings.aligned(982), 992)

@@ -1,5 +1,5 @@
 // Captures the Mac's system audio (not ClawRDP's own) with ScreenCaptureKit while a client has
-// audio on, converts it to 16-bit PCM and hands ~10 ms chunks to the core. The stream is
+// audio on, converts it to 16-bit PCM and hands ~20 ms chunks to the core. The stream is
 // audio-only and bound to the display the session is showing, so it must start after that
 // display exists and be replaced when the display topology changes.
 
@@ -20,7 +20,12 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     /// The 2x2 dummy video frames of the audio stream are discarded here; kept off `queue`
     /// so video delivery can never delay audio PCM.
     private let discardQueue = DispatchQueue(label: "dev.clawrdp.audio.video-discard", qos: .utility)
-    private let onPCM: @Sendable (Data) -> Void
+    private let clock: MediaClock
+    private let feedback: @Sendable () -> Double
+    private let rateConverter = PCMSampleRate()
+    private var lastRate = 0.0
+    private var lastSound = -1.0
+    private let onPCM: @Sendable (Data, UInt32) -> Bool
     private let onStop: @Sendable (Error) -> Void
     private let sampleRate: Int
     private let channels: Int
@@ -31,13 +36,23 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     private let lock = NSLock()
     private var stream: SCStream?
     private var stopped = false
+    private var sentFrames: UInt64 = 0
+    private var previousEnd = -1.0
+    private var maxGapMS = 0.0
+    private var sourceStart = 0.0, sourceDuration = 0.0, sourceDriftMS = 0.0
+    private var discontinuities = 0
+    private var buffers = 0, invalid = 0, silent = 0, rejected = 0, accepted = 0
+    private var lastReport = 0.0
 
     init(sampleRate: Int, channels: Int, displayID: CGDirectDisplayID?,
-         onPCM: @escaping @Sendable (Data) -> Void,
+         clock: MediaClock, feedback: @escaping @Sendable () -> Double,
+         onPCM: @escaping @Sendable (Data, UInt32) -> Bool,
          onStop: @escaping @Sendable (Error) -> Void = { _ in }) {
         self.sampleRate = sampleRate
         self.channels = channels
         self.displayID = displayID
+        self.clock = clock
+        self.feedback = feedback
         self.onPCM = onPCM
         self.onStop = onStop
         super.init()
@@ -133,12 +148,59 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sampleBuffer.isValid else { return }
         let current: Bool = lock.withLock { self.stream === stream }
-        guard current,
-              let pcm = PCMConverter.int16Interleaved(sampleBuffer, channels: channels) else { return }
-        // ScreenCaptureKit delivers buffers even when nothing is playing; don't spend 1.5 Mbit/s
-        // streaming pure digital silence (clients handle gaps).
-        guard !PCMConverter.isSilent(pcm) else { return }
-        onPCM(pcm)
+        guard current else { return }
+        buffers += 1
+        defer {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastReport >= 5 {
+                lastReport = now
+                log.notice("PCM clock driftMs=\(self.sourceDriftMS) maxGapMs=\(self.maxGapMS) breaks=\(self.discontinuities) sentFrames=\(self.sentFrames)")
+                maxGapMS = 0
+                log.notice("PCM buffers=\(self.buffers) invalid=\(self.invalid) silent=\(self.silent) accepted=\(self.accepted) rejected=\(self.rejected)")
+            }
+        }
+        guard let description = sampleBuffer.formatDescription,
+              let rate = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee.mSampleRate,
+              let input = PCMConverter.int16Interleaved(sampleBuffer, channels: channels),
+              let pcm = rateConverter.convert(input, from: rate, to: sampleRate) else {
+            invalid += 1
+            return
+        }
+        if rate != lastRate {
+            lastRate = rate
+            log.notice("Audio sourceHz=\(rate) wireHz=\(self.sampleRate) sourceFrames=\(input.count/4) outputFrames=\(pcm.count/4)")
+        }
+        let now = MediaClock.now
+        let stamp = sampleBuffer.presentationTimeStamp.seconds
+        let pts = (0...5).contains(now - stamp) ? stamp : now
+        guard now - pts < 0.2 else { rejected += 1; return }
+        let duration = Double(pcm.count / 4) / Double(sampleRate)
+        if sourceDuration == 0 || abs(pts - sourceStart - sourceDuration) > 0.100 {
+            if sourceDuration > 0 { discontinuities += 1 }
+            sourceStart = pts
+            sourceDuration = 0
+        }
+        sourceDriftMS = (pts - sourceStart - sourceDuration) * 1000
+        sourceDuration += duration
+        // Preserve short silent intervals within speech, then return to idle.
+        if PCMConverter.isSilent(pcm) {
+            silent += 1
+            if now - lastSound > 1.0 { previousEnd = -1; return }
+        } else { lastSound = now }
+        // Audio is the continuous reference. Varying a PCM FIFO delay
+        // creates gaps on growth and bursts on shrink, even on a LAN.
+        clock.audio(pts: pts, now: now, feedback: feedback())
+        // Capture callbacks are already paced. A second timer and per-wave
+        // expiry can drop the middle of a word when the callback queue stalls.
+        for wave in PCMFramer.split(pcm, rate: sampleRate, channels: channels, pts: pts) {
+            let stamp = UInt32(truncatingIfNeeded: UInt64(max(0, wave.pts) * 1000))
+            if onPCM(wave.data, stamp) {
+                if previousEnd >= 0 { maxGapMS = max(maxGapMS, (wave.pts - previousEnd) * 1000) }
+                previousEnd = wave.pts + Double(wave.data.count / 4) / Double(sampleRate)
+                sentFrames += UInt64(wave.data.count / 4)
+                accepted += 1
+            } else { rejected += 1 }
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

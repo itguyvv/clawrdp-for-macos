@@ -41,7 +41,7 @@ pub use helper::TlsIdentityCtx;
 pub use server::{
     ConnectionHandler, CredentialDecision, CredentialValidationError, CredentialValidator, Credentials,
     CredentialsRejected, ExactMatchCredentialValidator, PostConnectionAction, RdpServer, RdpServerOptions,
-    RdpServerSecurity, ServerEvent, ServerEventSender, TransportTls, is_authentication_failure,
+    RdpServerSecurity, LiveAudio, ServerEvent, ServerEventSender, TransportTls, is_authentication_failure,
 };
 pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
 

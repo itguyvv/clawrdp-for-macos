@@ -151,6 +151,13 @@ impl RdpServerDisplay for TestPatternDisplay {
         Ok(Box::new(TestPatternUpdates {
             size: self.size,
             sent: false,
+            video: Arc::clone(&self.video),
+            bitmap: self.video.bitmap_output(),
+            initial: tokio::time::Instant::now() + std::time::Duration::from_millis(
+                // Large desktops can take longer to negotiate. A legacy
+                // full-screen bitmap competes with the initial TCP IDR.
+                if u32::from(self.size.width) * u32::from(self.size.height) >= 3_000_000 { 3000 } else { 650 }
+            ),
             pointer: rx,
         }))
     }
@@ -159,6 +166,9 @@ impl RdpServerDisplay for TestPatternDisplay {
 struct TestPatternUpdates {
     size: DesktopSize,
     sent: bool,
+    video: Arc<VideoSession>,
+    bitmap: tokio::sync::mpsc::Receiver<DisplayUpdate>,
+    initial: tokio::time::Instant,
     pointer: UnboundedReceiver<DisplayUpdate>,
 }
 
@@ -181,20 +191,21 @@ impl TestPatternUpdates {
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for TestPatternUpdates {
     async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
-        if !self.sent {
-            self.sent = true;
-            info!(
-                width = self.size.width,
-                height = self.size.height,
-                "Sending test frame"
-            );
-            return Ok(Some(self.frame()));
-        }
-        // After the frame, only cursor shapes flow here (video goes over EGFX). Never return
-        // `None` (that ends the session): if the pointer source goes away, just idle.
-        match self.pointer.recv().await {
-            Some(update) => Ok(Some(update)),
-            None => std::future::pending().await,
+        // Allow EGFX to initialize before sending a full legacy bitmap.
+        // Otherwise the initial bitmap competes with the first IDR on TCP.
+        loop {
+            tokio::select! {
+                Some(update) = self.pointer.recv() => return Ok(Some(update)),
+                Some(update) = self.bitmap.recv() => return Ok(Some(update)),
+                _ = tokio::time::sleep_until(self.initial), if !self.sent => {
+                    self.sent = true;
+                    if !self.video.streaming() {
+                        info!("No EGFX desktop yet; sending legacy preview");
+                        return Ok(Some(self.frame()));
+                    }
+                }
+                else => return std::future::pending().await,
+            }
         }
     }
 }

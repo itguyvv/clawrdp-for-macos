@@ -556,6 +556,11 @@ impl FrameTracker {
             self.client_queue_depth = queue_depth;
         }
 
+        // An ACK for a retired desktop cannot retire newer work.
+        if !self.unacknowledged.contains_key(&frame_id) {
+            return None;
+        }
+
         // MS-RDPEGFX 2.2.4.1: frameId is "the ID of the last frame that was decoded" —
         // CUMULATIVE. Real clients (mstsc) batch acknowledgements and skip frame ids;
         // removing only the exact id leaves the skipped ones as permanent ghosts in
@@ -1197,6 +1202,13 @@ impl GraphicsPipelineServer {
     #[must_use]
     pub fn frames_in_flight(&self) -> u32 {
         self.frames.in_flight()
+    }
+
+    /// Count only ACKs which retired an outstanding frame. A transport ACK
+    /// or a duplicate EGFX acknowledgement does not prove graphics progress.
+    #[must_use]
+    pub fn frame_ack_progress(&self) -> (u64, bool) {
+        (self.frames.total_acked(), self.frames.is_ack_suspended())
     }
 
     /// Get the last reported client queue depth

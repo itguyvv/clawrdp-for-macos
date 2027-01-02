@@ -43,6 +43,7 @@ fn utf16z(text: &str) -> Vec<u8> {
 #[derive(Debug, Default)]
 struct AudioSeen {
     waves: Vec<Vec<u8>>,
+    arrivals: Vec<Instant>,
 }
 
 #[derive(Debug)]
@@ -56,7 +57,9 @@ impl RdpsndClientHandler for AudioClient {
         &self.formats
     }
     fn wave(&mut self, _format_no: usize, _ts: u32, data: Cow<'_, [u8]>) {
-        self.seen.lock().unwrap().waves.push(data.into_owned());
+        let mut seen = self.seen.lock().unwrap();
+        seen.arrivals.push(Instant::now());
+        seen.waves.push(data.into_owned());
     }
     fn set_volume(&mut self, _volume: VolumePdu) {}
     fn set_pitch(&mut self, _pitch: PitchPdu) {}
@@ -134,6 +137,30 @@ async fn clip_send(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audio_and_clipboard_round_trip() {
+    check_audio_clipboard(48_000, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_rate_client_uses_44100_even_when_listed_second() {
+    check_audio_clipboard(44_100, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_pcm_round_trip() {
+    check_audio_clipboard(32_000, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_44100_round_trip() {
+    check_audio_clipboard(44_100, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adpcm_wire_roundtrip() {
+    check_audio_clipboard(44_100, true, true).await;
+}
+
+async fn check_audio_clipboard(expected_rate: u32, dual_rate: bool, adpcm: bool) {
     let events: Arc<Mutex<Vec<CoreEvent>>> = Arc::default();
     let log = Arc::clone(&events);
     let config = ServerConfig {
@@ -161,15 +188,24 @@ async fn audio_and_clipboard_round_trip() {
             let pcm = AudioFormat {
                 format: WaveFormat::PCM,
                 n_channels: 2,
-                n_samples_per_sec: 48_000,
-                n_avg_bytes_per_sec: 192_000,
+                n_samples_per_sec: expected_rate,
+                n_avg_bytes_per_sec: expected_rate * 4,
                 n_block_align: 4,
                 bits_per_sample: 16,
                 data: None,
             };
             c.attach_static_channel(Rdpsnd::new(Box::new(AudioClient {
                 seen: audio,
-                formats: vec![pcm],
+                formats: if adpcm { vec![pcm, clawrdp_core::ms_adpcm::format()] } else if dual_rate {
+                    let other = AudioFormat {
+                        n_samples_per_sec: 48_000,
+                        n_avg_bytes_per_sec: 192_000,
+                        ..pcm.clone()
+                    };
+                    vec![other, pcm]
+                } else {
+                    vec![pcm]
+                },
             })));
             c.attach_static_channel(CliprdrClient::new(Box::new(ClipClient { seen: clip })));
         })
@@ -178,7 +214,18 @@ async fn audio_and_clipboard_round_trip() {
     let mut stage = client::active_stage(result);
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 800, 600);
 
-    let pcm: Vec<u8> = (0..960u32).flat_map(|i| (i as u16).to_le_bytes()).collect();
+    // Exercise SVC fragmentation, 8-bit block number wrap and gaps of
+    // digital silence with a deterministic non-musical stereo sample ramp.
+    let count = if dual_rate { 600 } else { 3 };
+    let hz = if expected_rate == 32_000 { 100 } else { 50 };
+    let blocks: Vec<Vec<u8>> = (0..count).map(|n| {
+        (0..expected_rate / hz).flat_map(|i| {
+            let x = if n % 100 >= 90 { 0 } else { (i + n * 997) as i16 };
+            [x.to_le_bytes(), x.wrapping_neg().to_le_bytes()].concat()
+        }).collect()
+    }).collect();
+    let mut submitted = 0;
+    let mut due = Instant::now();
     let host_text = "hello from the Mac ✓";
     let client_text = "copied on the client";
     let mut step = 0;
@@ -190,16 +237,47 @@ async fn audio_and_clipboard_round_trip() {
                 matches!(
                     e,
                     CoreEvent::AudioStart {
-                        rate: 48_000,
+                        rate,
                         channels: 2
-                    }
+                    } if *rate == expected_rate
                 )
             }) =>
             {
-                assert!(server.audio().submit_pcm(&pcm));
+                due = Instant::now();
                 step = 1;
             }
-            1 if audio_seen.lock().unwrap().waves.contains(&pcm) => step = 2,
+            1 if submitted < blocks.len() && Instant::now() >= due => {
+                // Simulate coalesced capture callbacks. Each pair must reach
+                // the decoder at the negotiated sample cadence.
+                for _ in 0..if adpcm { 2 } else { 1 } {
+                    assert!(server.audio().submit_pcm(&blocks[submitted]));
+                    submitted += 1;
+                    due += Duration::from_millis(1000 / u64::from(hz));
+                }
+            }
+            1 if audio_seen.lock().unwrap().waves.len() >= blocks.len() => {
+                let received = audio_seen.lock().unwrap();
+                assert_eq!(received.waves.len(), blocks.len());
+                for (i, (a, b)) in blocks.iter().zip(&received.waves).enumerate() {
+                    if adpcm {
+                        assert_eq!(b.len(), 894);
+                        assert_eq!(&b[10..14], &a[..4]);
+                        assert_eq!(&b[6..10], &a[4..8]);
+                    } else {
+                        assert!(a == b, "PCM mismatch at block {i}");
+                    }
+                }
+                if adpcm {
+                    let gaps: Vec<_> = received.arrivals.windows(2)
+                        .map(|p| p[1].duration_since(p[0]).as_micros()).collect();
+                    let bursts = gaps.iter().filter(|&&d| d < 5000).count();
+                    let stalls = gaps.iter().filter(|&&d| d > 35000).count();
+                    eprintln!("received={} bursts={bursts} stalls={stalls}", received.waves.len());
+                    // Allow occasional OS scheduling noise on loaded CI hosts.
+                    assert!(bursts + stalls < gaps.len() / 20);
+                }
+                step = 2;
+            }
             // Clipboard init: the client answers Monitor Ready with its (empty) format list…
             2 if clip_seen.lock().unwrap().asked_for_format_list => {
                 clip_send(&mut stage, &mut session, |c| c.initiate_copy(&[])).await;
@@ -268,7 +346,7 @@ async fn audio_and_clipboard_round_trip() {
             }
             _ => {}
         }
-        let Ok(read) = tokio::time::timeout(Duration::from_millis(50), session.read_pdu()).await
+        let Ok(read) = tokio::time::timeout(Duration::from_millis(if step == 1 { 3 } else { 50 }), session.read_pdu()).await
         else {
             continue;
         };

@@ -1,18 +1,5 @@
-// Adapts the encoder bit rate to the network, once per second, from signals the core measures:
-// frames skipped or refused for backpressure, frames sent but not yet acknowledged, and the
-// smoothed send→ack time (EGFX frame acknowledgements, which include the client's decode time).
-//
-// Policy: back off immediately on any dropped frame (×0.7, or ×0.5 on heavy loss or a deep ack
-// queue). A single second of high latency alone does NOT back off — client decode hiccups and
-// momentary stalls show up as latency spikes, and cutting the bit rate for them only degrades
-// colour fidelity — but two consecutive seconds past the latency baseline do, gently (×0.85;
-// ×0.5 when far past it). Recover after 2 healthy seconds (×1.15), never below the floor or
-// above the target. The floor is deliberately high (target/4, ≥2.5 Mbit/s): below that the
-// encoder starts crushing chroma and large grey/white areas visibly drift warm and cold.
-// Latency is judged relative to the best latency seen this session, so a slow-but-steady link
-// isn't mistaken for congestion. The target itself can move: the adaptive frame rate raises it
-// when motion switches the session from the 30 fps base to 60 fps and lowers it again after.
-
+// One sample per second. EGFX ACKs include decode time, and may stop
+// entirely on a static desktop. Only new confirmations count as recovery.
 import Foundation
 
 struct AdaptiveBitrate: Equatable {
@@ -21,79 +8,279 @@ struct AdaptiveBitrate: Equatable {
         var framesInFlight: Int
         var ackLatencyMs: Double
         var framesSent: Int
+        var progressed = true
+        var pressure = 0
+        var audioActive = false
     }
 
     private(set) var target: Int
-    let floor: Int
     private(set) var current: Int
-    private var healthySeconds = 0
-    private var bestLatencyMs = Double.infinity
-    private var previousLatencyBad = false
-    /// Samples seen since the session started; the first two are a warm-up.
-    private var samples = 0
-
-    init(target: Int) {
-        self.target = target
-        self.floor = max(2_500_000, target / 4)
-        self.current = target
-    }
-
-    /// True when the last sample showed congestion (for the stats readout).
     private(set) var congested = false
+    private var recoverySamples = 0
+    private var healthy = 0
+    private var previousSlow = false
+    private var previousFull = false
+    private var best = Double.infinity
+    private(set) var limit = Int.max
+    let floor = 500_000
 
-    /// Moves the bit rate ceiling (e.g. when the frame rate switches between 30 and 60 fps).
-    /// Raising it is applied immediately; lowering it clamps the current rate. Returns the new
-    /// bit rate if it changed.
-    mutating func setTarget(_ newTarget: Int) -> Int? {
-        let clamped = max(floor, newTarget)
-        guard clamped != target else { return nil }
-        let previous = current
-        let previousTarget = target
-        target = clamped
-        // Raising the ceiling (motion switched to 60 fps) is used right away; lowering it
-        // clamps the current rate but never lifts a congestion-reduced rate back up.
-        current = clamped > previousTarget ? clamped : min(current, clamped)
-        healthySeconds = 0
-        return current == previous ? nil : current
+    init(target: Int, initial: Int? = nil) {
+        self.target = max(500_000, target)
+        current = min(self.target, max(500_000, initial ?? target))
+        if current < self.target { limit = current <= 1_500_000 ? 10 : 20 }
     }
 
-    /// Feeds one second of measurements; returns the new bit rate if it changed.
-    mutating func update(_ sample: Sample) -> Int? {
-        samples += 1
-        // Warm-up: the client's first decodes are slow (cold decoder, first IDR) and a
-        // couple of frames get refused while the pipeline fills. Treating that as
-        // congestion kicks off a back-off spiral at the very start of every session.
-        if samples <= 2 {
-            if sample.ackLatencyMs > 0 { bestLatencyMs = min(bestLatencyMs, sample.ackLatencyMs) }
-            congested = false
+    // Reuse a bounded portion of proven capacity. A paused stream hasn't
+    // lost packets merely because there were no frames to acknowledge.
+    mutating func resume() -> Int {
+        guard !congested, best <= 80, current >= 4_000_000 else { return restart() }
+        current = min(current, 8_000_000)
+        limit = 30
+        healthy = 0
+        previousSlow = false
+        previousFull = false
+        return current
+    }
+
+    mutating func restart() -> Int {
+        current = min(current, 1_500_000)
+        limit = min(limit, 10)
+        healthy = 0
+        previousSlow = false
+        previousFull = false
+        return current
+    }
+
+    mutating func setTarget(_ newTarget: Int) -> Int? {
+        let old = current
+        target = max(floor, newTarget)
+        current = min(target, current)
+        return old == current ? nil : current
+    }
+
+    mutating func update(_ sample: Sample, sentBytes: Int = 0) -> Int? {
+        let pending = sample.framesInFlight
+        guard pending > 0 || sample.framesSent > 0 || sample.progressed && sample.ackLatencyMs > 0 else {
             return nil
         }
-        if sample.ackLatencyMs > 0 { bestLatencyMs = min(bestLatencyMs, sample.ackLatencyMs) }
-        let latencyLimit = max(80, (bestLatencyMs.isFinite ? bestLatencyMs : 0) * 3)
-        let latencyBad = sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit
-        let backlog = sample.framesInFlight > 6
-        // Any refused/skipped frame is real loss; a deep ack queue or latency far past the
-        // healthy baseline means the link is saturated even before frames start dropping.
-        let severe = sample.skippedFrames >= 4 || sample.framesInFlight > 9
-            || (sample.ackLatencyMs > 0 && sample.ackLatencyMs > latencyLimit * 3)
-        // One bad-latency second alone is not congestion (could be a client decode hiccup);
-        // two in a row are.
-        // A single refused frame is not congestion either (a momentary full in-flight
-        // window while the client presents); two or more per second is.
-        congested = sample.skippedFrames >= 2 || backlog || (latencyBad && previousLatencyBad)
-        previousLatencyBad = latencyBad
-        let previous = current
+        let delay = sample.ackLatencyMs
+        if sample.progressed && delay > 0 { best = min(best, delay) }
+        // Filling the three-frame window briefly is normal at 30 fps.
+        // Coalesced captures and encoder drops do not prove packet loss.
+        let slow = delay > min(220, max(120, best * 3))
+        let stalled = pending > 0 && !sample.progressed
+        let full = pending >= 3
+        let severe = stalled || delay >= 450
+        let persistent = slow && previousSlow && (full || previousFull || delay >= 180)
+        // UDP retries and queued fragments can precede an EGFX timeout by
+        // several seconds. Never raise the budget on a congested interval.
+        let stressed = sample.pressure >= 2 || (sample.pressure > 0 && (delay >= 80 || full))
+        congested = severe || persistent || stressed
+        previousFull = full
+        previousSlow = slow
+        let old = current
         if congested {
-            healthySeconds = 0
-            let factor: Double = severe ? 0.5 : (sample.skippedFrames == 0 && !backlog ? 0.85 : 0.7)
-            current = max(floor, Int((Double(current) * factor).rounded()))
-        } else if sample.framesSent > 0 {
-            healthySeconds += 1
-            if healthySeconds >= 2, current < target {
-                current = min(target, Int((Double(current) * 1.15).rounded()))
-                healthySeconds = 0
+            healthy = 0
+            current = max(floor, current * (severe ? 50 : 80) / 100)
+            // The configured peak can be much higher than the current
+            // useful rate. Only rebase on a sustained, ACK-limited interval.
+            if persistent && sample.progressed && sample.framesSent >= 4 &&
+                sample.skippedFrames > 0 && sentBytes >= 125_000 {
+                current = min(current, max(floor, sentBytes * 9))
+            }
+            if stressed || persistent {
+                recoverySamples = 2
+                if sample.progressed && sample.framesSent >= 4 && sentBytes >= 100_000 {
+                    // Preserve space for active stereo PCM, including TCP
+                    // framing, when estimating a sustainable aggregate rate.
+                    let sound = sample.audioActive ? 1_600_000 : 0
+                    let total = sentBytes * 8 + sound
+                    let headroom = sample.pressure >= 2 ? 15 : 8
+                    let safe = max(floor, total - total * headroom / 100 - sound)
+                    if sample.pressure > 0 || sample.audioActive { current = min(current, safe) }
+                }
+            }
+            if severe { current = min(current, 1_500_000) }
+            limit = stalled ? 5 : delay >= 450 ? 10 : delay >= 250 ? 15 : 20
+        } else if sample.pressure > 0 {
+            healthy = 0
+            limit = min(limit, 30)
+        } else if sample.progressed && sample.framesSent > 0 && !slow {
+            healthy += 1
+            // Lift the frame ceiling immediately when ACKs drain. Increase
+            // byte budget more slowly so a new burst cannot flood the link.
+            if !full { limit = delay <= 80 ? Int.max : 24 }
+            let fast = delay > 0 && delay <= 55 && !full && sample.framesSent >= 4
+            if recoverySamples > 0 {
+                recoverySamples -= 1
+                healthy = 0
+            } else if fast || healthy >= 2 {
+                healthy = 0
+                current = min(target, max(current + (fast ? 500_000 : 250_000), current * 130 / 100))
+            }
+        } else {
+            healthy = 0
+        }
+        return current == old ? nil : current
+    }
+}
+
+// One observation per statistics interval. Distinguish a changing desktop
+// from a stationary screen that still supplies SCK callbacks. Avoid continuous
+// high-rate capture when the source, encoder or ACK window can't sustain it.
+struct DisplayCadence {
+    let ceiling: Int
+    private(set) var desired: Int
+    private var healthy = 0
+    private var quiet = 0
+    private var starved = 0
+    private var slow = 0
+    private var cooldown = 0
+
+    init(ceiling: Int) {
+        self.ceiling = ceiling
+        desired = min(30, ceiling)
+    }
+
+    mutating func observe(_ sample: AdaptiveBitrate.Sample, active: Int, moving: Bool,
+                          bytes: Int, encodeMS: Double, budget: Int, congested: Bool, useful: Int? = nil) {
+        let base = min(ceiling, 30)
+        cooldown = max(0, cooldown - 1)
+        quiet = !moving && bytes < 48_000 ? quiet + 1 : 0
+        // Lower capture itself when encoding/transport is discarding most
+        // frames. Do not mistake a static, event-driven desktop for loss.
+        let blocked = congested || sample.pressure >= 2 || sample.skippedFrames >= 5
+        starved = blocked && sample.framesSent < 15 ? starved + 1 : 0
+        if starved >= 2 {
+            desired = min(base, sample.framesSent < 8 ? 10 : 15)
+            healthy = 0
+            cooldown = 3
+            return
+        }
+        if quiet >= 4 {
+            desired = min(quiet >= 8 && (useful ?? sample.framesSent) < 4 ? 10 : 15, base)
+            healthy = 0
+            slow = 0
+            return
+        }
+        if moving || bytes >= 48_000 { desired = max(base, desired) }
+        let responsive = sample.progressed && sample.ackLatencyMs > 0 && sample.ackLatencyMs <= 42
+        // At 60 Hz a 24/30 fps source often produces tiny repeat frames.
+        // Use encoded size as a cheap activity hint; never drop references.
+        let updates = useful ?? sample.framesSent
+        let ready = moving && responsive && updates >= 24 && encodeMS > 0 && encodeMS <= 16.5
+            && !congested && sample.framesInFlight < 3 && bytes * 12 <= budget
+        healthy = ready ? healthy + 1 : 0
+        if active > base {
+            slow = updates < 42 || sample.ackLatencyMs > 65 || encodeMS > 19 ? slow + 1 : 0
+        } else { slow = 0 }
+        if congested || slow >= 2 {
+            desired = base
+            cooldown = 8
+            healthy = 0
+        } else if cooldown == 0 && healthy >= 2 {
+            desired = ceiling
+        }
+    }
+}
+
+// Only change ScreenCaptureKit itself after sustained pressure. Fast changes
+// stay in the submission queue so reconfiguration cannot oscillate with input.
+struct CaptureGovernor {
+    private var candidate: Int?
+    private var since = 0.0
+    private var lastChange = -Double.infinity
+
+    mutating func update(cap: Int, desired: Int, active: Int, now: Double) -> Int? {
+        let next = min(cap, desired <= 10 ? 10 : desired <= 15 ? 15 : desired <= 20 ? 20 : desired <= 30 ? 30 : cap)
+        if candidate != next { candidate = next; since = now }
+        let wake = active < 30 && next >= 30
+        let settle: Double = next < active ? 0.8 : 1.5
+        guard active != next, wake || (now - since >= settle && now - lastChange >= (next < active ? 2 : 3)) else { return nil }
+        lastChange = now
+        return next
+    }
+}
+
+// Meter encoded bytes before admitting another capture. Use a short burst
+// allowance for small deltas; do not accumulate credit while the desktop is
+// idle. The EGFX window remains the hard bound on outstanding frames.
+struct DesktopPacer {
+    private var due = -Double.infinity
+    private var last = -Double.infinity
+    private var scrollingUntil = -Double.infinity
+    private var interactionUntil = -Double.infinity
+    private var lastInteractive = -Double.infinity
+
+    mutating func input(scroll: Bool, now: Double) {
+        if scroll { scrollingUntil = now + 0.45 }
+        else { interactionUntil = now + 0.10 }
+    }
+
+    func scrolling(at now: Double) -> Bool { now < scrollingUntil }
+
+    func ceiling(at now: Double, negotiated: Int, network: Int) -> Int {
+        // Allow the next wheel delta to probe recovery, never override
+        // backpressure or byte debt. Don't reconfigure SCK per wheel event.
+        min(negotiated, scrolling(at: now) ? max(20, network) : network)
+    }
+
+    func delay(now: Double, fps: Int, negotiated: Int, forced: Bool) -> Double {
+        if forced || (now < interactionUntil && now - lastInteractive >= 0.08) { return 0 }
+        let interval = fps < negotiated ? 1.0 / Double(fps) : 0
+        return max(0, max(last + interval, due - 0.012) - now)
+    }
+
+    mutating func begin(now: Double) {
+        last = now
+        if now < interactionUntil { lastInteractive = now; interactionUntil = -.infinity }
+    }
+
+    mutating func sent(bytes: Int, bitsPerSecond: Int) {
+        // One large IDR must not freeze the next interaction for seconds.
+        let cost = Double(bytes) * 8 / Double(max(1, bitsPerSecond))
+        due = min(last + 0.25, max(last, due) + cost)
+    }
+}
+
+// Close the loop on bytes per picture, before the pacer has to discard
+// captures. Ignore IDRs and isolated bursts. Use asymmetric hysteresis so
+// small deltas do not change quality from one picture to the next.
+struct MotionBudget {
+    static func refreshQP(width: Int, height: Int, budget: Int) -> Int {
+        // Constrain the first reliable frame before we have an ACK estimate.
+        let bitsPerPixel = Double(budget) / Double(max(1, width * height))
+        return bitsPerPixel < 0.25 ? 37 : bitsPerPixel < 0.65 ? 33 : bitsPerPixel < 1.5 ? 29 : 24
+    }
+
+    private(set) var qp = 24
+    private var pressure = 0
+    private var spare = 0
+    private var last = -Double.infinity
+
+    mutating func begin(now: Double) -> Int {
+        if now - last > 0.45 { self = MotionBudget() }
+        last = now
+        return qp
+    }
+
+    mutating func observe(bytes: Int, key: Bool, rate: Int, fps: Int) {
+        guard !key, fps > 0, rate > 0 else { return }
+        let ratio = Double(bytes) * 8 * Double(fps) / Double(rate)
+        if ratio > 1.15 {
+            spare = 0
+            pressure += 1
+            if pressure >= 2 {
+                qp = min(32, qp + min(5, max(1, Int(4 * log2(ratio)))))
+                pressure = 0
+            }
+        } else {
+            pressure = 0
+            spare = ratio < 0.65 ? spare + 1 : 0
+            if spare >= 8 {
+                qp = max(24, qp - 2)
+                spare = 0
             }
         }
-        return current == previous ? nil : current
     }
 }

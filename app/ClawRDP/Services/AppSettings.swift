@@ -100,7 +100,7 @@ final class AppSettings: ObservableObject {
     var diagnosticsSummary: [String: String] {
         [
             "displayMode": displayMode.rawValue,
-            "maxFrameRate": maxFrameRate == 0 ? "auto(30-60)" : "\(maxFrameRate)", "quality": quality.rawValue,
+            "maxFrameRate": maxFrameRate == 0 ? "auto(up to 60)" : "\(maxFrameRate)", "quality": quality.rawValue,
             "swapControlCommand": "\(swapControlCommand)", "showsStatsOverlay": "\(showsStatsOverlay)",
             "keepAwake": "\(keepAwake)", "port": "\(port)", "lanOnly": "\(lanOnly)",
             "allowlist": allowlist.isEmpty ? "(none)" : allowlist,

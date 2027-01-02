@@ -29,7 +29,9 @@ final class FakeProvider: VirtualDisplayProvider {
     var fail = false
     var created: [FakeVirtualDisplay] = []
     var requests: [Request] = []
-    func create(widthPixels: Int, heightPixels: Int, hiDPI: Bool) async throws -> VirtualDisplay {
+    var rates: [Int] = []
+    func create(widthPixels: Int, heightPixels: Int, hiDPI: Bool, refreshRate: Int) async throws -> VirtualDisplay {
+        rates.append(refreshRate)
         requests.append(Request(width: widthPixels, height: heightPixels, hiDPI: hiDPI))
         if fail { throw VirtualDisplayError.applyFailed }
         let display = FakeVirtualDisplay(id: CGDirectDisplayID(100 + created.count))
@@ -43,6 +45,15 @@ final class DisplayServiceTests: XCTestCase {
     private func makeService(physical: [CGDirectDisplayID], provider: FakeProvider) -> DisplayService {
         DisplayService(provider: provider, physicalDisplays: { physical },
                        boundsOf: { CGRect(x: 0, y: 0, width: Double($0), height: 100) })
+    }
+
+    func testRefreshRateTracksConsumerAcrossSessions() async {
+        let provider = FakeProvider()
+        let service = makeService(physical: [], provider: provider)
+        for fps in [30, 30, 60] {
+            _ = await service.prepare(width: 1080, height: 1124, scalePercent: 100, mode: .virtual, frameRate: fps)
+        }
+        XCTAssertEqual(provider.rates, [30, 60])
     }
 
     func testAutomaticUsesPhysicalWhenAScreenIsAttached() async {

@@ -85,6 +85,8 @@ impl<'a> Datagram<'a> {
 struct Pending {
     source: u32,
     bytes: Vec<u8>,
+    sent_at: Instant,
+    retried: bool,
     retry_at: Instant,
     retry_delay: Duration,
 }
@@ -96,6 +98,8 @@ pub(crate) struct ReliableUdp {
     next_coded: u32,
     next_source: u32,
     pending: VecDeque<Pending>,
+    timing: Option<(Duration, Duration)>,
+    retry_gate: Option<Instant>,
     receive_next: u32,
     reorder: BTreeMap<u32, Vec<u8>>,
     highest_received: Option<u32>,
@@ -112,6 +116,8 @@ impl ReliableUdp {
             next_coded: local_initial.wrapping_add(1),
             next_source: local_initial.wrapping_add(1),
             pending: VecDeque::new(),
+            timing: None,
+            retry_gate: None,
             receive_next: peer_initial.wrapping_add(1),
             reorder: BTreeMap::new(),
             highest_received: None,
@@ -181,11 +187,17 @@ impl ReliableUdp {
         let source = self.next_source;
         self.next_coded = coded.wrapping_add(1);
         self.next_source = source.wrapping_add(1);
+        let now = Instant::now();
+        let timeout = self.timing.map_or(RETRANSMIT, |(mean, deviation)| {
+            (mean + 4 * deviation).clamp(Duration::from_millis(90), Duration::from_secs(1))
+        });
         self.pending.push_back(Pending {
+            sent_at: now,
+            retried: false,
             source,
             bytes: payload.to_vec(),
-            retry_at: Instant::now() + RETRANSMIT,
-            retry_delay: RETRANSMIT,
+            retry_at: now + timeout,
+            retry_delay: timeout,
         });
         self.encode(Some(SourcePacket { coded, source, data: payload }))
     }
@@ -198,14 +210,24 @@ impl ReliableUdp {
             }
             return Vec::new();
         }
+        // A whole flight can time out together. Repair oldest holes first
+        // without replaying the entire send window in one Wi-Fi burst.
+        if self.retry_gate.is_some_and(|deadline| now < deadline) {
+            return Vec::new();
+        }
         let mut due = Vec::new();
         for slot in &mut self.pending {
             if now >= slot.retry_at {
+                slot.retried = true;
                 let coded = self.next_coded;
                 self.next_coded = coded.wrapping_add(1);
                 slot.retry_delay = (2 * slot.retry_delay).min(Duration::from_secs(2));
                 slot.retry_at = now + slot.retry_delay;
                 due.push((coded, slot.source, slot.bytes.clone()));
+                if due.len() == 4 {
+                    self.retry_gate = Some(now + Duration::from_millis(2));
+                    break;
+                }
             }
         }
         due.iter().map(|(coded, source, data)| self.encode(Some(SourcePacket {
@@ -248,15 +270,40 @@ impl ReliableUdp {
         if datagram.ack_vector.is_empty() || !after(self.next_source, datagram.highest) {
             return;
         }
+        // Count selectively acknowledged newer packets within this vector.
+        // Repeated copies of the same ACK cannot manufacture fast loss.
+        let now = Instant::now();
+        let mut sample = None;
+        let mut newer = 0;
         let mut offset = 0;
         for &run in datagram.ack_vector {
             let length = u32::from(run & 0x3f) + 1;
+            let range = offset..offset + length;
             if run & 0xc0 == 0 {
                 self.pending.retain(|slot| {
-                    !(offset..offset + length).contains(&datagram.highest.wrapping_sub(slot.source))
+                    let acked = range.contains(&datagram.highest.wrapping_sub(slot.source));
+                    if acked && !slot.retried && sample.is_none() {
+                        sample = Some(now.saturating_duration_since(slot.sent_at));
+                    }
+                    !acked
                 });
+                newer += length;
+            } else if run & 0xc0 == 0xc0 && newer >= 3 {
+                for slot in &mut self.pending {
+                    if !slot.retried && range.contains(&datagram.highest.wrapping_sub(slot.source)) {
+                        // Allow brief Wi-Fi reordering before one early retry.
+                        slot.retry_at = slot.retry_at.min(now + Duration::from_millis(12));
+                    }
+                }
             }
             offset += length;
+        }
+        // One RTT sample per ACK; retransmitted packets are ambiguous.
+        if let Some(rtt) = sample {
+            self.timing = Some(match self.timing {
+                Some((mean, dev)) => ((7 * mean + rtt) / 8, (3 * dev + mean.abs_diff(rtt)) / 4),
+                None => (rtt, rtt / 2),
+            });
         }
     }
 
@@ -305,6 +352,41 @@ mod tests {
         assert_eq!(source.coded, 0xec471ae4);
         assert_eq!(source.source, source.coded);
         assert_eq!(source.data, &[0x17, 0x03, 0x03, 0x00]);
+    }
+
+    #[test]
+    fn recovery_batches_are_bounded_without_losing_the_tail() {
+        let mut tx = ReliableUdp::accepted(110, 30, 64, Vec::new());
+        tx.syn_ack = None;
+        for n in 0..9 { tx.send_data(&[n]); }
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(tx.retransmit(now).len(), 4);
+        assert!(tx.retransmit(now).is_empty());
+        assert_eq!(tx.retransmit(now + Duration::from_millis(2)).len(), 4);
+        assert_eq!(tx.retransmit(now + Duration::from_millis(4)).len(), 1);
+    }
+
+    #[test]
+    fn early_repair_needs_distinct_newer_sources_and_respects_backoff() {
+        let mut tx = ReliableUdp::accepted(110, u32::MAX - 1, 64, Vec::new());
+        let mut rx = ReliableUdp::accepted(u32::MAX - 1, 110, 64, Vec::new());
+        tx.syn_ack = None;
+        rx.syn_ack = None;
+        tx.send_data(b"missing");
+        for n in 1..=3 {
+            let ack = rx.feed(&tx.send_data(&[n])).unwrap().transmit.remove(0);
+            for _ in 0..4 { tx.feed(&ack).unwrap(); }
+            let now = Instant::now();
+            assert!(tx.retransmit(now).is_empty());
+            let repair = tx.retransmit(now + Duration::from_millis(20));
+            assert_eq!(repair.len(), usize::from(n == 3));
+            assert!(tx.retransmit(now + Duration::from_millis(40)).is_empty());
+        }
+        assert_eq!(tx.unacked_count(), 1);
+        tx.send_data(b"tail");
+        let tail = tx.pending.back().unwrap();
+        assert!(tail.retry_delay >= Duration::from_millis(90));
+        assert!(tail.retry_delay < RETRANSMIT);
     }
 
     #[test]

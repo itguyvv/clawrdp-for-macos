@@ -28,6 +28,10 @@ pub type GfxServerHandle = Arc<Mutex<GraphicsPipelineServer>>;
 /// Implements `ServerEventSender` so the factory can signal the server event loop
 /// when EGFX frames are ready to be drained and sent.
 pub trait GfxServerFactory: ServerEventSender + Send {
+    fn start_bitmap_recovery(&self) {}
+    fn set_transport_pressure(&self, _level: u8) {}
+    fn refresh_desktop(&self) {}
+
     /// Create a handler for EGFX callbacks (caps negotiation, frame acks).
     fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler>;
 

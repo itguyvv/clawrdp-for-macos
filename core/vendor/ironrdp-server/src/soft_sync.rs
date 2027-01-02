@@ -37,7 +37,48 @@ enum Phase {
     Fallback { retired: u32 },
 }
 
+// Session-local progress timer. A live UDP socket can keep acknowledging
+// datagrams even when mstsc no longer acknowledges decoded graphics.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_AFTER: Duration = Duration::from_secs(180);
+type Peer = std::net::IpAddr;
+// The listener has one active tunnel. Bound reconnect history to one peer.
+static LAST_FAILURE: std::sync::Mutex<Option<(Peer, Instant)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn cooling_down(peer: Option<Peer>, now: Instant) -> bool {
+    LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|(ip, until)| peer == Some(ip) && now < until)
+}
+
+#[derive(Default)]
+struct FrameWatch {
+    waiting: Option<(u64, Instant)>,
+    warned: bool,
+}
+
+impl FrameWatch {
+    fn stalled(&mut self, now: Instant, acked: u64, waiting: bool) -> bool {
+        if !waiting {
+            self.waiting = None;
+            return false;
+        }
+        if let Some((previous, since)) = self.waiting && previous == acked {
+            let elapsed = now.saturating_duration_since(since);
+            if !self.warned && elapsed >= Duration::from_millis(500) {
+                tracing::info!(acked, "EGFX waiting for frame ACK for 500 ms");
+                self.warned = true;
+            }
+            return elapsed >= FRAME_TIMEOUT;
+        }
+        self.warned = false;
+        self.waiting = Some((acked, now));
+        false
+    }
+}
+
 pub(crate) struct GraphicsTransport {
+    pub(crate) peer: Option<Peer>,
+    watch: FrameWatch,
     pub(crate) request_id: u32,
     pub(crate) tunnel: Arc<Tunnel>,
     client_confirmed: bool,
@@ -47,7 +88,7 @@ pub(crate) struct GraphicsTransport {
 
 impl GraphicsTransport {
     pub(crate) fn new(request_id: u32, tunnel: Arc<Tunnel>) -> Self {
-        Self { request_id, tunnel, client_confirmed: false, logged_inbound: false, phase: Phase::Tcp }
+        Self { peer: None, watch: FrameWatch::default(), request_id, tunnel, client_confirmed: false, logged_inbound: false, phase: Phase::Tcp }
     }
 
     pub(crate) fn confirm_tunnel(&mut self, request_id: u32, result: u32) {
@@ -95,6 +136,21 @@ impl GraphicsTransport {
         match self.phase { Phase::Fallback { retired } => Some(retired), _ => None }
     }
 
+    pub(crate) fn stalled(&mut self, now: Instant, acked: u64, pending: bool) -> bool {
+        let active = matches!(self.phase, Phase::Udp { .. });
+        let expired = self.watch.stalled(now, acked, active && pending);
+        // A stopped decoder AND severe transport pressure indicate a dead
+        // path earlier than the decoder-only deadline. Keep draining IDRs.
+        if !expired {
+            return self.tunnel.pressure() >= 2 && !self.tunnel.draining()
+                && self.watch.waiting.is_some_and(|(_, since)| now.saturating_duration_since(since) >= Duration::from_millis(950));
+        }
+        // Large IDRs can span many congestion windows. Do not declare a
+        // decoder stall while the transport is still retiring datagrams.
+        !self.tunnel.draining() || self.watch.waiting.is_some_and(|(_, since)|
+            now.saturating_duration_since(since) >= Duration::from_secs(5))
+    }
+
     pub(crate) fn failed(&self, now: Instant) -> bool {
         match self.phase {
             Phase::Requested { deadline, .. } => now >= deadline || self.tunnel.state() == TunnelState::Closed,
@@ -108,8 +164,11 @@ impl GraphicsTransport {
             Phase::Requested { channel, .. } | Phase::Udp { channel, .. } => channel,
             _ => return None,
         };
+        if let Some(ip) = self.peer {
+            *LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((ip, Instant::now() + RETRY_AFTER));
+        }
         self.phase = Phase::Fallback { retired: channel };
-        self.tunnel.close();
+        self.tunnel.retire_graphics();
         Some(channel)
     }
 }
@@ -123,6 +182,33 @@ impl Drop for GraphicsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_ignores_idle_suppression_and_resets_on_real_ack() {
+        let mut watch = FrameWatch::default();
+        let t = Instant::now();
+        assert!(!watch.stalled(t, 1, true));
+        assert!(!watch.stalled(t + Duration::from_secs(1), 2, true));
+        assert!(!watch.stalled(t + FRAME_TIMEOUT, 2, true));
+        assert!(!watch.stalled(t + FRAME_TIMEOUT, 2, false));
+        let resume = t + Duration::from_secs(660);
+        assert!(!watch.stalled(resume, 2, true));
+        assert!(!watch.stalled(resume + Duration::from_millis(1999), 2, true));
+        assert!(watch.stalled(resume + FRAME_TIMEOUT, 2, true));
+    }
+
+    #[test]
+    fn only_failed_peer_uses_tcp_during_cooldown() {
+        let ip = Some(Peer::from([192, 0, 2, 12]));
+        let mut graphics = GraphicsTransport::new(1, Arc::new(Tunnel::default()));
+        graphics.peer = ip;
+        graphics.requested(4, Instant::now());
+        assert_eq!(graphics.fallback(), Some(4));
+        let now = Instant::now();
+        assert!(cooling_down(ip, now));
+        assert!(!cooling_down(Some(Peer::from([192, 0, 2, 13])), now));
+        assert!(!cooling_down(ip, now + RETRY_AFTER));
+    }
 
     #[test]
     fn request_and_response_use_reliable_udp_for_one_dvc() {

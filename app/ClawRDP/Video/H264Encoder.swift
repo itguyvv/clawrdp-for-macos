@@ -14,6 +14,7 @@ struct EncodedFrame: Sendable {
     let isKeyframe: Bool
     /// Wall time from `encode` to the output callback.
     let encodeDuration: TimeInterval
+    let capturePTS: Double
 }
 
 enum EncoderError: Error, Equatable {
@@ -28,8 +29,6 @@ final class H264Encoder: @unchecked Sendable {
         var height: Int
         var frameRate: Int = 60
         var averageBitRate: Int
-        /// Seconds between unsolicited IDRs (recovery for clients that missed one).
-        var keyframeIntervalSeconds: Double = 10
         /// Production requires the hardware encoder; tests on VMs may allow software.
         var requireHardware = true
         /// Apple's low-latency rate control (selects the real-time "rtvc" encoder).
@@ -45,6 +44,9 @@ final class H264Encoder: @unchecked Sendable {
         }
     }
 
+    // Select the rate-control model once, before the first frame. Per-frame
+    // QP must be supplied on every frame, including IDRs, or never at all.
+    private(set) var desktopQP: Int?
     let settings: Settings
     private let session: VTCompressionSession
     private let output: @Sendable (EncodedFrame) -> Void
@@ -71,15 +73,15 @@ final class H264Encoder: @unchecked Sendable {
         guard status == noErr, let created else { throw EncoderError.sessionCreation(status) }
         session = created
 
-        let keyframeFrames = Int(Double(settings.frameRate) * settings.keyframeIntervalSeconds)
         let properties: [(CFString, Any)] = [
             (kVTCompressionPropertyKey_RealTime, true),
             (kVTCompressionPropertyKey_AllowFrameReordering, false),
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel),
             (kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC),
             (kVTCompressionPropertyKey_ExpectedFrameRate, settings.frameRate),
-            (kVTCompressionPropertyKey_MaxKeyFrameInterval, keyframeFrames),
-            (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, settings.keyframeIntervalSeconds),
+            // Both transports are reliable. Request IDRs on session and
+            // decoder transitions, not on a timer over a static desktop.
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, Int(Int32.max)),
             (kVTCompressionPropertyKey_AverageBitRate, settings.averageBitRate),
             // NOTE: deliberately NO DataRateLimits. A per-second burst cap forces
             // VideoToolbox to stall frame output after every large keyframe (the cap
@@ -103,6 +105,19 @@ final class H264Encoder: @unchecked Sendable {
                     throw EncoderError.property(key as String, status)
                 }
                 log.notice("Encoder ignored \(key as String, privacy: .public): \(status)")
+            }
+        }
+        if settings.lowLatencyRateControl {
+            if copyProperty(kVTCompressionPropertyKey_SupportsBaseFrameQP) as? Bool == true {
+                desktopQP = 24
+                log.notice("Desktop H264 baseQP=24 with application pacing")
+            } else {
+                // Older encoders can only bound QP. Give the encoder headroom
+                // for a single scroll delta; the sender still meters the bytes.
+                let result = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
+                                                  value: 24 as CFNumber)
+                log.notice("Desktop H264 fallback maxQP=24 status=\(result, privacy: .public)")
+                setBitRate(settings.averageBitRate)
             }
         }
         VTCompressionSessionPrepareToEncodeFrames(session)
@@ -138,31 +153,37 @@ final class H264Encoder: @unchecked Sendable {
     }
 
     /// Encodes one frame asynchronously; `output` is called on a VideoToolbox thread.
-    func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime, forceKeyframe: Bool) {
+    func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime, forceKeyframe: Bool, pictureQP: Int? = nil,
+                onDrop: (@Sendable () -> Void)? = nil) {
         let started = CFAbsoluteTimeGetCurrent()
-        let options: CFDictionary? = forceKeyframe
-            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        var options: [CFString: Any] = [:]
+        if forceKeyframe { options[kVTEncodeFrameOptionKey_ForceKeyFrame] = true }
+        if let desktopQP { options[kVTEncodeFrameOptionKey_BaseFrameQP] = pictureQP ?? desktopQP }
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: pixelBuffer, presentationTimeStamp: presentationTime,
-            duration: .invalid, frameProperties: options, infoFlagsOut: nil
+            duration: .invalid, frameProperties: options as CFDictionary, infoFlagsOut: nil
         ) { [output, log] status, _, sampleBuffer in
             guard status == noErr, let sampleBuffer else {
-                log.error("Encode failed: \(status)")
+                if status != noErr { log.error("Encode failed: \(status)") }
+                onDrop?()
                 return
             }
-            guard let frame = Self.annexB(from: sampleBuffer) else { return }
+            guard let frame = Self.annexB(from: sampleBuffer) else { onDrop?(); return }
             output(EncodedFrame(data: frame.data, isKeyframe: frame.isKeyframe,
-                                encodeDuration: CFAbsoluteTimeGetCurrent() - started))
+                                encodeDuration: CFAbsoluteTimeGetCurrent() - started, capturePTS: presentationTime.seconds))
         }
         if status != noErr {
             log.error("VTCompressionSessionEncodeFrame failed: \(status)")
+            onDrop?()
         }
     }
 
     /// Changes the bit rate live (adaptive bitrate); takes effect within a few frames.
     func setBitRate(_ bitsPerSecond: Int) {
+        guard desktopQP == nil else { return }
+        let rate = settings.lowLatencyRateControl ? max(5_000_000, bitsPerSecond) : bitsPerSecond
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
-                             value: bitsPerSecond as CFTypeRef)
+                             value: rate as CFTypeRef)
         // No DataRateLimits: per-second burst caps stall output after keyframes.
     }
 

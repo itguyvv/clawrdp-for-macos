@@ -348,6 +348,7 @@ async fn handle_connection(
         audio: shared.audio.session(),
         clipboard: shared.clipboard.session(),
     });
+    hubs.audio.bind_video(&hubs.video);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     {
         let mut inner = shared.lock_inner();
@@ -388,6 +389,7 @@ async fn handle_connection(
             Arc::clone(&hubs.video),
             Arc::clone(&shared.pointer),
         ))
+        .with_display_suppressed_handle(Arc::clone(&hubs.video.suppressed))
         .with_honor_client_desktop_size(true)
         .with_gfx_factory(Some(Box::new(GfxFactory::new(Arc::clone(&hubs.video)))))
         .with_sound_factory(Some(Box::new(SoundFactory::new(Arc::clone(&hubs.audio)))))

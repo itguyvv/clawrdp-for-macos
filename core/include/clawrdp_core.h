@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#define FRAMES 882
+
 /**
  * Largest shape every client accepts without the Large Pointer capability.
  */
@@ -328,7 +330,17 @@ typedef struct {
    * see `RAW_QUALITY_NAMES` in video.rs). Always 0 on the H.264 path.
    */
   uint8_t raw_tier;
+  uint8_t pressure;
+  uint8_t audio_active;
+  uint8_t bitmap;
 } CtVideoStats;
+
+typedef struct {
+  size_t scanned;
+  size_t changed;
+  size_t copied;
+  size_t missed;
+} CtRawStats;
 
 #ifdef __cplusplus
 extern "C" {
@@ -513,6 +525,22 @@ CtStatus ct_server_set_credentials(const CtServer *server,
 bool ct_server_submit_audio(const CtServer *server, const uint8_t *pcm, size_t len);
 
 /**
+ * Capture timestamp in host uptime milliseconds, modulo 2^32.
+ * # Safety
+ * Same pointer contract as ct_server_submit_audio.
+ */
+bool ct_server_submit_audio_pts(const CtServer *server,
+                                const uint8_t *pcm,
+                                size_t len,
+                                uint32_t pts);
+
+/**
+ * # Safety
+ * server is null or a live handle.
+ */
+uint32_t ct_server_audio_feedback_ms(const CtServer *server);
+
+/**
  * Offers the host clipboard's formats to the client. `ids[i]` with optional `names[i]`
  * (null for standard formats). Returns false if the clipboard channel isn't ready.
  *
@@ -605,6 +633,22 @@ bool ct_clipboard_take_file(const CtServer *server, uint32_t stream_id, CtBuffer
 void ct_server_hide_pointer(const CtServer *server);
 
 /**
+ * Whether the current client has requested suppression of display updates.
+ *
+ * # Safety
+ * `server` must be null or a live pointer from `ct_server_start`.
+ */
+bool ct_server_output_suppressed(const CtServer *server);
+
+/**
+ * Require a complete image on the next foreground frame.
+ *
+ * # Safety
+ * `server` must be null or a live pointer from `ct_server_start`.
+ */
+void ct_server_request_repaint(const CtServer *server);
+
+/**
  * True if a frame submitted now would be sent (session ready, no backpressure). Lets the
  * host skip encoding work it would only throw away.
  *
@@ -629,6 +673,25 @@ CtVideoCodec ct_server_video_codec(const CtServer *server);
  * `server` must be null or a live pointer from `ct_server_start`.
  */
 CtVideoStats ct_server_video_stats(const CtServer *server);
+
+/**
+ * Submit BGRA with optional damage hints. One byte per row-major 64x64 tile.
+ * Audit mode also checks omitted tiles and reports any misses.
+ *
+ * # Safety
+ * The server must be live, data and mask readable for their respective lengths
+ * (mask may be null for a full scan), and stats a unique writable output pointer.
+ */
+CtSubmitResult ct_server_submit_damage(const CtServer *server,
+                                       const uint8_t *data,
+                                       size_t len,
+                                       uint16_t width,
+                                       uint16_t height,
+                                       size_t stride,
+                                       const uint8_t *mask,
+                                       size_t count,
+                                       bool audit,
+                                       CtRawStats *stats);
 
 #ifdef __cplusplus
 }  // extern "C"

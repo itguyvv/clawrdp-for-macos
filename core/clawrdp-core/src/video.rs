@@ -26,6 +26,8 @@
 //! the hybrid; do not enable it in production until its byte stream has been byte-verified
 //! against a reference implementation on real clients.
 
+use crate::raw_flow::RawFlow;
+use crate::raw_diff::{CtRawStats, Frame};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -75,7 +77,7 @@ pub enum VideoCodec {
 /// Tile edge for the raw/hybrid path. The 64×64 grid is what RemoteFX Progressive requires;
 /// ClearCodec works on the same grid, and every full tile is > 1024 pixels so IronRDP's
 /// ClearCodec encoder never touches its glyph cache for them (see `submit_bgra`).
-const TILE: usize = 64;
+pub(crate) const TILE: usize = 64;
 /// Tiles at or below this many pixels use ClearCodec only: the encoder would use its
 /// glyph cache for them, which is state the client has to keep in sync with our encoder.
 const MIN_PROGRESSIVE_AREA: usize = 1024;
@@ -201,6 +203,9 @@ pub struct VideoStats {
     /// Raw/hybrid path: current RemoteFX Progressive quality tier (index into
     /// [`RAW_QUALITY_NAMES`]); 0 (ultra) on the H.264 path and before any congestion.
     pub raw_tier: u8,
+    pub pressure: u8,
+    pub audio_active: u8,
+    pub bitmap: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -544,8 +549,13 @@ pub struct VideoSession {
     inner: Mutex<Inner>,
     // Touched from handler callbacks (pipeline mutex held): atomics only.
     channel_open: AtomicBool,
+    pub(crate) ack_suspended: AtomicBool,
+    pressure: std::sync::atomic::AtomicU8,
+    last_audio: Mutex<Option<Instant>>,
+    audio_pressure: Mutex<Option<Instant>>,
     session_size: AtomicU32,
     frames_acked: AtomicU64,
+    pub(crate) suppressed: Arc<AtomicBool>,
     /// Send time per in-flight frame id. Its own lock: taken from the handler (pipeline mutex
     /// held) and from `submit_h264` *after* the pipeline mutex is released, never nested.
     send_times: Mutex<HashMap<u32, Instant>>,
@@ -556,9 +566,12 @@ pub struct VideoSession {
 
 struct Inner {
     handle: Option<GfxServerHandle>,
+    bitmap: Option<tokio::sync::mpsc::Sender<ironrdp_server::DisplayUpdate>>,
+    bitmap_due: Option<Instant>,
     sender: Option<UnboundedSender<ServerEvent>>,
     surface: Option<u16>,
     need_keyframe: bool,
+    foreground_repaint: bool,
     started: Instant,
     frames_sent: u64,
     bytes_sent: u64,
@@ -571,12 +584,14 @@ struct Inner {
     /// frame because the client acks slowly (software decode of near-lossless tiles).
     /// Current in-flight cap (sized from ack latency; see submit_bgra).
     inflight_cap: u32,
+    raw_flow: RawFlow,
     /// Per-session codec mix: Progressive tiles are DWT-heavy for software decoders, so
     /// when the client acks slowly at low traffic (decode-bound), the session drops them
     /// and serves pure ClearCodec (near-trivial to decode). True = hybrid allowed.
     progressive_allowed: bool,
     /// Consecutive high-latency submissions while hybrid is on (decode-bound detector).
     slow_hybrid_frames: u32,
+    last_hybrid_ack: u64,
     /// Next ClearCodec `seqNumber`; advanced only for streams actually sent.
     clear_seq: u8,
     /// Raw path: congestion-driven RemoteFX Progressive quality tier.
@@ -599,25 +614,35 @@ impl VideoSession {
             sink,
             inner: Mutex::new(Inner {
                 handle: None,
+                bitmap: None,
+                bitmap_due: None,
                 sender: None,
                 surface: None,
                 need_keyframe: true,
+                foreground_repaint: false,
                 started: Instant::now(),
                 frames_sent: 0,
                 bytes_sent: 0,
                 frames_dropped: 0,
                 shown: Vec::new(),
                 clear: ClearCodecEncoder::new(),
-            inflight_cap: 3,
-            progressive_allowed: true,
-            slow_hybrid_frames: 0,
+                inflight_cap: 3,
+                raw_flow: RawFlow::default(),
+                progressive_allowed: true,
+                slow_hybrid_frames: 0,
+                last_hybrid_ack: 0,
                 clear_seq: 0,
                 raw_quality: RawQuality::new(),
                 progressive_frame: 0,
             }),
             channel_open: AtomicBool::new(false),
+            ack_suspended: AtomicBool::new(false),
+            pressure: Default::default(),
+            last_audio: Mutex::new(None),
+            audio_pressure: Mutex::new(None),
             session_size: AtomicU32::new(pack(1920, 1080)),
             frames_acked: AtomicU64::new(0),
+            suppressed: Arc::new(AtomicBool::new(false)),
             send_times: Mutex::new(HashMap::new()),
             ack_latency_us: AtomicU32::new(0),
             avc: AtomicBool::new(true),
@@ -643,18 +668,91 @@ impl VideoSession {
         unpack(self.session_size.load(Ordering::Acquire))
     }
 
+    pub(crate) fn set_pressure(&self, level: u8) {
+        self.pressure.store(level, Ordering::Relaxed);
+    }
+
+    // Only use transport-level feedback here. A slow client mixer is
+    // not network congestion and must never lower the graphics budget.
+    pub(crate) fn note_audio_pressure(&self) {
+        *self.audio_pressure.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn link_pressure(&self) -> u8 {
+        if self.audio_pressure.lock().unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(750)) {
+            return 2;
+        }
+        self.pressure.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_audio(&self) {
+        *self.last_audio.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    pub(crate) fn invalidate_desktop(&self) {
+        let mut inner = self.lock();
+        inner.need_keyframe = true;
+        inner.shown.clear();
+    }
+
+    pub(crate) fn bitmap_output(&self) -> tokio::sync::mpsc::Receiver<ironrdp_server::DisplayUpdate> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        self.lock().bitmap = Some(tx);
+        rx
+    }
+
+    pub(crate) fn streaming(&self) -> bool {
+        self.channel_open.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn start_bitmap(&self) {
+        self.on_close();
+        {
+            let mut inner = self.lock();
+            inner.handle = None;
+            inner.surface = None;
+            inner.shown.clear();
+            inner.bitmap_due = Some(Instant::now());
+            inner.frames_sent = 0;
+            inner.frames_dropped = 0;
+            inner.bytes_sent = 0;
+        }
+        self.frames_acked.store(0, Ordering::Release);
+        self.ack_latency_us.store(0, Ordering::Release);
+        self.send_times.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.avc.store(false, Ordering::Release);
+        self.channel_open.store(true, Ordering::Release);
+        let (width, height) = self.session_size();
+        warn!(width, height, "TCP bitmap recovery active");
+        (self.sink)(CoreEvent::VideoStart { width, height });
+    }
+
+    // A static desktop has no outstanding frame. A minimized desktop must
+    // keep playing audio even though the client deliberately stopped video.
+    pub(crate) fn video_behind(&self) -> bool {
+        !self.ack_suspended.load(Ordering::Acquire) && !self.suppressed.load(Ordering::Acquire) &&
+            self.send_times.lock().unwrap_or_else(|e| e.into_inner()).values()
+                .any(|sent| sent.elapsed() > Duration::from_secs(2))
+    }
+
     /// A new connection built its pipeline: forget the previous session's state.
     pub fn attach(&self, handle: GfxServerHandle) {
         {
             let mut inner = self.lock();
             inner.inflight_cap = 3;
+            inner.raw_flow = RawFlow::default();
             inner.progressive_allowed = true;
+            inner.last_hybrid_ack = 0;
             inner.slow_hybrid_frames = 0;
         }
         let mut inner = self.lock();
+        self.ack_suspended.store(false, Ordering::Release);
         inner.handle = Some(handle);
+        inner.bitmap_due = None;
         inner.surface = None;
         inner.need_keyframe = true;
+        inner.foreground_repaint = false;
         inner.started = Instant::now();
         inner.frames_sent = 0;
         inner.bytes_sent = 0;
@@ -717,15 +815,20 @@ impl VideoSession {
     pub(crate) fn on_frame_ack(&self, frame_id: u32) {
         // Frame ids are 0-based and sequential, so "everything up to frame_id" is
         // frame_id + 1 frames.
-        self.frames_acked
-            .fetch_max(u64::from(frame_id) + 1, Ordering::AcqRel);
-        let sent_at = self
-            .send_times
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&frame_id);
+
+        let sent_at = {
+            let mut times = self.send_times.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = times.remove(&frame_id);
+            if sent.is_some() { times.retain(|id, _| *id > frame_id); }
+            sent
+        };
         if let Some(sent_at) = sent_at {
+            self.frames_acked.fetch_max(u64::from(frame_id) + 1, Ordering::AcqRel);
+            if frame_id == 0 { info!(elapsed_ms = ?sent_at.elapsed().as_millis(), "First desktop frame acknowledged"); }
             let sample = u32::try_from(sent_at.elapsed().as_micros()).unwrap_or(u32::MAX);
+            if sample >= 1_000_000 {
+                info!(frame_id, ack_ms = sample / 1000, "Delayed EGFX frame acknowledgement");
+            }
             // EWMA with alpha 1/8: smooth enough to ignore single hiccups, quick enough to react.
             let old = self.ack_latency_us.load(Ordering::Acquire);
             let new = if old == 0 {
@@ -773,13 +876,39 @@ impl VideoSession {
         if !self.channel_open.load(Ordering::Acquire) {
             return false;
         }
-        let handle = self.lock().handle.clone();
-        let Some(handle) = handle else { return false };
-        // Never block the capture thread on the pipeline; if it's busy, say "not now".
-        match handle.try_lock() {
-            Ok(gfx) => gfx.is_ready() && !gfx.should_backpressure(),
-            Err(_) => false,
+        let mut inner = self.lock();
+        if let Some(due) = inner.bitmap_due {
+            return Instant::now() >= due && inner.bitmap.as_ref().is_some_and(|tx| tx.capacity() > 0);
         }
+        let Some(handle) = inner.handle.clone() else { return false };
+        let Ok(gfx) = handle.try_lock() else { return false };
+        if !gfx.is_ready() { return false; }
+        if self.avc.load(Ordering::Acquire) {
+            // With live audio, avoid feeding three more frames into a
+            // stalled reliable UDP stream. Preserve foreground IDR credit.
+            if !inner.foreground_repaint && !self.ack_suspended.load(Ordering::Acquire)
+                && self.link_pressure() >= 2 && gfx.frames_in_flight() >= 1
+                && self.last_audio.lock().unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return false;
+            }
+            // A minimized client may still owe ACKs for the old desktop. Reserve
+            // at most one extra slot for its first foreground IDR.
+            return !gfx.should_backpressure()
+                || (inner.foreground_repaint && gfx.frames_in_flight() < inner.inflight_cap + 1);
+        }
+        self.raw_allowed(&mut inner, &gfx)
+    }
+
+    fn raw_allowed(&self, inner: &mut Inner, gfx: &GraphicsPipelineServer) -> bool {
+        inner.raw_flow.poll(
+            Instant::now(),
+            self.frames_acked.load(Ordering::Acquire),
+            gfx.frames_in_flight(),
+            gfx.should_backpressure(),
+            self.suppressed.load(Ordering::Relaxed),
+            gfx.client_queue_depth(),
+        )
     }
 
     pub fn stats(&self) -> VideoStats {
@@ -794,6 +923,10 @@ impl VideoSession {
                 .unwrap_or(u32::MAX),
             ack_latency_us: self.ack_latency_us.load(Ordering::Acquire),
             raw_tier: u8::try_from(inner.raw_quality.tier).unwrap_or(u8::MAX),
+            pressure: self.link_pressure(),
+            audio_active: u8::from(self.last_audio.lock().unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))),
+            bitmap: u8::from(inner.bitmap_due.is_some()),
         }
     }
 
@@ -845,7 +978,15 @@ impl VideoSession {
                 quantization_parameter: 22,
                 quality: 100,
             };
+            let extra = inner.foreground_repaint && keyframe && gfx.should_backpressure()
+                && gfx.frames_in_flight() == inner.inflight_cap;
+            if extra {
+                gfx.set_max_frames_in_flight(inner.inflight_cap + 1);
+            }
             let frame_id = gfx.send_avc420_frame(surface, data, &[region], timestamp_ms);
+            if extra {
+                gfx.set_max_frames_in_flight(inner.inflight_cap);
+            }
             (frame_id, gfx.channel_id(), gfx.drain_output())
         };
         let sent = frame_id.is_some();
@@ -857,6 +998,7 @@ impl VideoSession {
 
         if sent {
             inner.need_keyframe = false;
+            inner.foreground_repaint = false;
             inner.frames_sent += 1;
             inner.bytes_sent += data.len() as u64;
             SubmitResult::Sent
@@ -941,6 +1083,28 @@ impl VideoSession {
     /// can't be sent (backpressure) is simply dropped: the next one is diffed against what the
     /// client really has, so nothing is lost. `Sent` is also returned when nothing changed.
     pub fn submit_bgra(&self, data: &[u8], width: u16, height: u16, stride: usize) -> SubmitResult {
+        self.submit_damage(
+            data,
+            width,
+            height,
+            stride,
+            &[],
+            false,
+            &mut CtRawStats::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_damage(
+        &self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        stride: usize,
+        mask: &[u8],
+        audit: bool,
+        stats: &mut CtRawStats,
+    ) -> SubmitResult {
         if !self.channel_open.load(Ordering::Acquire) || self.avc.load(Ordering::Acquire) {
             return SubmitResult::NotReady;
         }
@@ -950,7 +1114,11 @@ impl VideoSession {
         }
         let (w, h) = (usize::from(width), usize::from(height));
         let row = w * 4;
-        if w == 0 || h == 0 || stride < row || data.len() < stride * (h - 1) + row {
+        if w == 0
+            || h == 0
+            || stride < row
+            || data.len() < stride.saturating_mul(h - 1).saturating_add(row)
+        {
             warn!(
                 width,
                 height,
@@ -962,13 +1130,46 @@ impl VideoSession {
         }
 
         let mut inner = self.lock();
+        if let Some(due) = inner.bitmap_due {
+            // The legacy bitmap path is a last resort. Bound both the number
+            // of queued frames and the rate, and only commit accepted damage.
+            let Some(tx) = inner.bitmap.clone() else { return SubmitResult::NotReady };
+            if Instant::now() < due { return SubmitResult::NotReady; }
+            let Ok(slot) = tx.try_reserve() else { return SubmitResult::NotReady };
+            let frame = Frame { data, width: w, height: h, stride };
+            let changes = frame.changes(&inner.shown, &[], false, stats);
+            inner.bitmap_due = Some(Instant::now() + Duration::from_millis(200));
+            if changes.is_empty() { return SubmitResult::Sent; }
+            let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+            for &(x, y) in &changes {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max((x + TILE).min(w));
+                bottom = bottom.max((y + TILE).min(h));
+            }
+            let pitch = (right - left) * 4;
+            let mut pixels = Vec::with_capacity(pitch * (bottom - top));
+            for y in top..bottom {
+                pixels.extend_from_slice(&data[y * stride + left * 4..y * stride + right * 4]);
+            }
+            inner.bytes_sent += pixels.len() as u64;
+            inner.frames_sent += 1;
+            slot.send(ironrdp_server::DisplayUpdate::Bitmap(ironrdp_server::BitmapUpdate {
+                x: left as u16, y: top as u16,
+                width: std::num::NonZeroU16::new((right - left) as u16).unwrap(),
+                height: std::num::NonZeroU16::new((bottom - top) as u16).unwrap(),
+                format: ironrdp_server::PixelFormat::BgrA32, data: pixels.into(),
+                stride: std::num::NonZeroUsize::new(pitch).unwrap(),
+            }));
+            stats.copied = frame.commit(&mut inner.shown, &changes);
+            return SubmitResult::Sent;
+        }
         let (Some(handle), Some(sender)) = (inner.handle.clone(), inner.sender.clone()) else {
             return SubmitResult::NotReady;
         };
         if inner.surface.is_none() {
             inner.shown.clear();
         }
-        let full = inner.shown.len() != row * h;
 
         // Congestion-driven quality tier for the progressive tiles in this frame.
         {
@@ -988,11 +1189,7 @@ impl VideoSession {
             // that latency, it just collapses the frame rate to 1/ack_latency (the
             // chronic "choppy" feel). A pipeline that is `latency × fps` frames deep
             // delivers a steady stream at the same per-frame latency.
-            let cap = if latency == 0 {
-                3
-            } else {
-                ((u64::from(latency) * 60 / 1_000_000) as u32 + 2).clamp(3, 16)
-            };
+            let cap = inner.raw_flow.cap(now, latency);
             if inner.inflight_cap != cap {
                 if let Some(gfx) = inner.handle.as_ref() {
                     gfx.lock()
@@ -1006,7 +1203,9 @@ impl VideoSession {
             // its software decoder can't keep up with RemoteFX Progressive tiles (inverse
             // DWT per 64x64 tile is expensive on phones). Fall back to ClearCodec-only for
             // this session - trivial to decode, slightly higher traffic. The client wins.
-            if inner.progressive_allowed {
+            // Ignore startup and never count one slow acknowledgement multiple times.
+            if inner.progressive_allowed && acked >= 12 && acked != inner.last_hybrid_ack {
+                inner.last_hybrid_ack = acked;
                 if latency > 120_000 && in_flight <= 12 {
                     inner.slow_hybrid_frames += 1;
                     if inner.slow_hybrid_frames >= 6 {
@@ -1014,7 +1213,7 @@ impl VideoSession {
                         inner.slow_hybrid_frames = 0;
                         warn!(
                             latency_us = latency,
-                            "Client decodes slower than we encode - serving ClearCodec only for this session"
+                            "Sustained slow acknowledgements - serving ClearCodec only for this session"
                         );
                     }
                 } else {
@@ -1030,61 +1229,61 @@ impl VideoSession {
         let mut tiles = Vec::new();
         let mut progressive = Vec::new();
         let mut clear_fallback = Vec::new();
-        let mut scratch = ProgressiveScratch::new();
+        let frame = Frame {
+            data,
+            width: w,
+            height: h,
+            stride,
+        };
+        let changes = frame.changes(&inner.shown, mask, audit, stats);
+        if changes.is_empty() {
+            return SubmitResult::Sent;
+        }
+        let mut scratch = None;
         let mut bytes = 0usize;
         let mut tile_buf = Vec::with_capacity(TILE * TILE * 4);
-        for ty in (0..h).step_by(TILE) {
+        for &(tx, ty) in &changes {
             let th = TILE.min(h - ty);
-            for tx in (0..w).step_by(TILE) {
-                let tw = TILE.min(w - tx);
-                let changed = full
-                    || (ty..ty + th).any(|y| {
-                        let src = &data[y * stride + tx * 4..y * stride + (tx + tw) * 4];
-                        src != &inner.shown[y * row + tx * 4..y * row + (tx + tw) * 4]
-                    });
-                if !changed {
+            let tw = TILE.min(w - tx);
+            tile_buf.clear();
+            for y in ty..ty + th {
+                tile_buf.extend_from_slice(&data[y * stride + tx * 4..y * stride + (tx + tw) * 4]);
+            }
+            let area = tw * th;
+            // Tile sizes are bounded by the u16 session size.
+            let (tw16, th16) = (tw as u16, th as u16);
+            let destination = ExclusiveRectangle {
+                left: tx as u16,
+                top: ty as u16,
+                right: (tx + tw) as u16,
+                bottom: (ty + th) as u16,
+            };
+            // One persistent encoder for every tile, like the proven production path:
+            // its output references the client-side ClearCodec cache state, and mixing
+            // encoders (a throwaway per small tile) desynced that state on real clients
+            // and rendered black surfaces.
+            let bitmap_data = inner.clear.encode(&tile_buf, tw16, th16);
+            if progressive_enabled()
+                && inner.progressive_allowed
+                && area > MIN_PROGRESSIVE_AREA
+                && bitmap_data.len() > CLEAR_TILE_LIMIT
+            {
+                let x_idx = (tx / TILE) as u16;
+                let y_idx = (ty / TILE) as u16;
+                if let Some(encoded) = scratch
+                    .get_or_insert_with(ProgressiveScratch::new)
+                    .encode_tile(&tile_buf, tw, th, x_idx, y_idx, &quant)
+                {
+                    progressive.push(encoded);
+                    clear_fallback.push((destination, bitmap_data));
                     continue;
                 }
-                tile_buf.clear();
-                for y in ty..ty + th {
-                    tile_buf
-                        .extend_from_slice(&data[y * stride + tx * 4..y * stride + (tx + tw) * 4]);
-                }
-                let area = tw * th;
-                // Tile sizes are bounded by the u16 session size.
-                let (tw16, th16) = (tw as u16, th as u16);
-                let destination = ExclusiveRectangle {
-                    left: tx as u16,
-                    top: ty as u16,
-                    right: (tx + tw) as u16,
-                    bottom: (ty + th) as u16,
-                };
-                // One persistent encoder for every tile, like the proven production path:
-                // its output references the client-side ClearCodec cache state, and mixing
-                // encoders (a throwaway per small tile) desynced that state on real clients
-                // and rendered black surfaces.
-                let bitmap_data = inner.clear.encode(&tile_buf, tw16, th16);
-                if progressive_enabled()
-                    && inner.progressive_allowed
-                    && area > MIN_PROGRESSIVE_AREA
-                    && bitmap_data.len() > CLEAR_TILE_LIMIT
-                {
-                    let x_idx = (tx / TILE) as u16;
-                    let y_idx = (ty / TILE) as u16;
-                    if let Some(encoded) =
-                        scratch.encode_tile(&tile_buf, tw, th, x_idx, y_idx, &quant)
-                    {
-                        progressive.push(encoded);
-                        clear_fallback.push((destination, bitmap_data));
-                        continue;
-                    }
-                }
-                bytes += bitmap_data.len();
-                tiles.push(MixedTilePayload::ClearCodec {
-                    destination,
-                    bitmap_data,
-                });
             }
+            bytes += bitmap_data.len();
+            tiles.push(MixedTilePayload::ClearCodec {
+                destination,
+                bitmap_data,
+            });
         }
         let mut progressive_sent = false;
         if !progressive.is_empty() {
@@ -1126,14 +1325,25 @@ impl VideoSession {
         let timestamp_ms = u32::try_from(inner.started.elapsed().as_millis()).unwrap_or(u32::MAX);
         let (frame_id, channel_id, messages) = {
             let mut gfx = handle.lock().unwrap_or_else(|e| e.into_inner());
-            if !gfx.is_ready() || gfx.should_backpressure() {
+            if !gfx.is_ready() || !self.raw_allowed(&mut inner, &gfx) {
                 return SubmitResult::NotReady;
             }
             // No surface yet implies `full` (`shown` was cleared above under the same lock).
             let Some(surface) = Self::ensure_surface(&mut inner, &mut gfx, width, height) else {
                 return SubmitResult::NotReady;
             };
+            // Temporarily permit exactly one additional *real* frame. Hold the
+            // pipeline lock until the old cap is restored and never forge an ACK.
+            let probe = gfx.should_backpressure();
+            if probe {
+                let limit = gfx.frames_in_flight() + 1;
+                gfx.set_max_frames_in_flight(limit);
+            }
             let frame_id = gfx.send_mixed_frame(surface, tiles, timestamp_ms);
+            if probe {
+                gfx.set_max_frames_in_flight(inner.inflight_cap);
+                if frame_id.is_some() { inner.raw_flow.probe_sent(); }
+            }
             (frame_id, gfx.channel_id(), gfx.drain_output())
         };
         if let Some(frame_id) = frame_id {
@@ -1146,13 +1356,7 @@ impl VideoSession {
             if progressive_sent {
                 inner.progressive_frame = inner.progressive_frame.wrapping_add(1);
             }
-            if full {
-                inner.shown = vec![0; row * h];
-            }
-            for y in 0..h {
-                inner.shown[y * row..(y + 1) * row]
-                    .copy_from_slice(&data[y * stride..y * stride + row]);
-            }
+            stats.copied = frame.commit(&mut inner.shown, &changes);
             inner.frames_sent += 1;
             inner.bytes_sent += bytes as u64;
             SubmitResult::Sent
@@ -1211,12 +1415,52 @@ impl VideoHub {
         }
     }
 
+    /// Read SuppressOutput independently of capture (including while capture is stopped).
+    pub(crate) fn output_suppressed(&self) -> bool {
+        self.with(|s| s.suppressed.load(Ordering::Acquire), false)
+    }
+
+    /// Repaint after refocus. Keep the EGFX surface, sequence numbers and ACK state intact.
+    pub(crate) fn request_repaint(&self) {
+        self.with(|s| {
+            let mut inner = s.lock();
+            inner.shown.clear();
+            inner.need_keyframe = true;
+            inner.foreground_repaint = s.avc.load(Ordering::Acquire);
+        }, ());
+    }
+
     pub fn submit_h264(&self, data: &[u8], keyframe: bool, width: u16, height: u16) -> SubmitResult {
         self.with(|s| s.submit_h264(data, keyframe, width, height), SubmitResult::NotReady)
     }
 
     pub fn submit_bgra(&self, data: &[u8], width: u16, height: u16, stride: usize) -> SubmitResult {
-        self.with(|s| s.submit_bgra(data, width, height, stride), SubmitResult::NotReady)
+        self.submit_damage(
+            data,
+            width,
+            height,
+            stride,
+            &[],
+            false,
+            &mut CtRawStats::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_damage(
+        &self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        stride: usize,
+        mask: &[u8],
+        audit: bool,
+        stats: &mut CtRawStats,
+    ) -> SubmitResult {
+        self.with(
+            |s| s.submit_damage(data, width, height, stride, mask, audit, stats),
+            SubmitResult::NotReady,
+        )
     }
 
     pub fn can_accept(&self) -> bool {
@@ -1239,6 +1483,79 @@ impl VideoHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitmap_rescue_keeps_latest_damage_and_bounds_queue() {
+        let session = VideoSession::new(Arc::new(|_| {}));
+        session.set_session_size(128, 64);
+        let mut rx = session.bitmap_output();
+        session.start_bitmap();
+        assert!(session.can_accept());
+        let mut pixels = vec![80; 128 * 64 * 4];
+        assert!(matches!(session.submit_bgra(&pixels, 128, 64, 512), SubmitResult::Sent));
+        assert!(!session.can_accept());
+        let Some(ironrdp_server::DisplayUpdate::Bitmap(first)) = rx.try_recv().ok() else { panic!() };
+        assert_eq!(first.data.as_ref(), &pixels);
+        pixels[300] = 1;
+        session.lock().bitmap_due = Some(Instant::now());
+        assert!(matches!(session.submit_bgra(&pixels, 128, 64, 512), SubmitResult::Sent));
+        let Some(ironrdp_server::DisplayUpdate::Bitmap(second)) = rx.try_recv().ok() else { panic!() };
+        assert_eq!(second.x, 64);
+        assert_eq!(second.data[44], 1);
+    }
+
+    #[test]
+    fn transport_audio_pressure_expires_without_masking_udp() {
+        let session = VideoSession::new(Arc::new(|_| {}));
+        session.set_pressure(1);
+        session.note_audio_pressure();
+        assert_eq!(session.stats().pressure, 2);
+        *session.audio_pressure.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(session.stats().pressure, 1);
+    }
+
+    #[test]
+    fn stale_ack_cannot_hide_a_stall_or_block_minimized_audio() {
+        let session = VideoSession::new(Arc::new(|_| {}));
+        session.send_times.lock().unwrap().insert(0, Instant::now() - Duration::from_secs(1));
+        session.on_frame_ack(235);
+        assert_eq!(session.stats().frames_acked, 0);
+        assert!(!session.video_behind(), "short video stalls must not mute audio");
+        session.send_times.lock().unwrap().insert(0, Instant::now() - Duration::from_secs(3));
+        assert!(session.video_behind());
+        session.suppressed.store(true, Ordering::Release);
+        assert!(!session.video_behind());
+        session.on_frame_ack(0);
+        assert_eq!(session.stats().frames_acked, 1);
+    }
+
+    #[test]
+    fn suppress_and_repaint_preserve_session_state() {
+        let hub = VideoHub::new(Arc::new(|_| {}));
+        let session = hub.session();
+        hub.set_current(Arc::clone(&session));
+        session.suppressed.store(true, Ordering::Release);
+        assert!(hub.output_suppressed());
+        {
+            let mut inner = session.lock();
+            inner.shown = vec![1, 2, 3, 4];
+            inner.need_keyframe = false;
+            inner.clear_seq = 89;
+            inner.frames_sent = 45;
+        }
+        session.suppressed.store(false, Ordering::Release);
+        assert!(!hub.output_suppressed());
+        hub.request_repaint();
+        {
+            let inner = session.lock();
+            assert!(inner.shown.is_empty() && inner.need_keyframe && inner.foreground_repaint);
+            assert_eq!((inner.clear_seq, inner.frames_sent), (89, 45));
+        }
+        session.suppressed.store(true, Ordering::Release);
+        hub.clear_if(&session);
+        assert!(!hub.output_suppressed());
+    }
+
     use ironrdp_graphics::progressive::decode_first_pass;
     use ironrdp_pdu::codecs::rfx::progressive::decode_progressive_stream;
 

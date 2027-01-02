@@ -127,6 +127,9 @@ pub struct CtVideoStats {
     /// Hybrid raw path: RemoteFX Progressive quality tier (0 = highest fidelity, 3 = lowest;
     /// see `RAW_QUALITY_NAMES` in video.rs). Always 0 on the H.264 path.
     pub raw_tier: u8,
+    pub pressure: u8,
+    pub audio_active: u8,
+    pub bitmap: u8,
 }
 
 /// Log severity for [`CtLogCallback`].
@@ -774,6 +777,28 @@ pub unsafe extern "C" fn ct_server_submit_audio(
     server.handle.audio().submit_pcm(pcm)
 }
 
+/// Capture timestamp in host uptime milliseconds, modulo 2^32.
+/// # Safety
+/// Same pointer contract as ct_server_submit_audio.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ct_server_submit_audio_pts(
+    server: *const CtServer, pcm: *const u8, len: usize, pts: u32,
+) -> bool {
+    // SAFETY: same as ct_server_submit_audio.
+    let (Some(server), Some(pcm)) = (unsafe { server.as_ref() }, unsafe { bytes(pcm, len) }) else {
+        return false;
+    };
+    server.handle.audio().timed(pcm, pts)
+}
+
+/// # Safety
+/// server is null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ct_server_audio_feedback_ms(server: *const CtServer) -> u32 {
+    // SAFETY: caller keeps server alive.
+    unsafe { server.as_ref() }.map_or(0, |s| s.handle.audio().feedback_ms())
+}
+
 /// Offers the host clipboard's formats to the client. `ids[i]` with optional `names[i]`
 /// (null for standard formats). Returns false if the clipboard channel isn't ready.
 ///
@@ -1023,6 +1048,28 @@ pub unsafe extern "C" fn ct_server_hide_pointer(server: *const CtServer) {
     }
 }
 
+/// Whether the current client has requested suppression of display updates.
+///
+/// # Safety
+/// `server` must be null or a live pointer from `ct_server_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ct_server_output_suppressed(server: *const CtServer) -> bool {
+    // SAFETY: null or live per the contract.
+    unsafe { server.as_ref() }.is_some_and(|s| s.handle.video().output_suppressed())
+}
+
+/// Require a complete image on the next foreground frame.
+///
+/// # Safety
+/// `server` must be null or a live pointer from `ct_server_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ct_server_request_repaint(server: *const CtServer) {
+    // SAFETY: null or live per the contract.
+    if let Some(s) = unsafe { server.as_ref() } {
+        s.handle.video().request_repaint();
+    }
+}
+
 /// True if a frame submitted now would be sent (session ready, no backpressure). Lets the
 /// host skip encoding work it would only throw away.
 ///
@@ -1067,6 +1114,9 @@ pub unsafe extern "C" fn ct_server_video_stats(server: *const CtServer) -> CtVid
         frames_in_flight: s.frames_in_flight,
         ack_latency_us: s.ack_latency_us,
         raw_tier: s.raw_tier,
+        pressure: s.pressure,
+        audio_active: s.audio_active,
+        bitmap: s.bitmap,
     }
 }
 
@@ -1304,5 +1354,45 @@ mod tests {
             ct_buffer_free(cert);
             ct_buffer_free(key);
         }
+    }
+}
+
+/// Submit BGRA with optional damage hints. One byte per row-major 64x64 tile.
+/// Audit mode also checks omitted tiles and reports any misses.
+///
+/// # Safety
+/// The server must be live, data and mask readable for their respective lengths
+/// (mask may be null for a full scan), and stats a unique writable output pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ct_server_submit_damage(
+    server: *const CtServer,
+    data: *const u8,
+    len: usize,
+    width: u16,
+    height: u16,
+    stride: usize,
+    mask: *const u8,
+    count: usize,
+    audit: bool,
+    stats: *mut crate::raw_diff::CtRawStats,
+) -> CtSubmitResult {
+    // SAFETY: the caller guarantees valid non-overlapping buffers for this synchronous call.
+    let (Some(server), Some(data), Some(stats)) = (
+        unsafe { server.as_ref() },
+        unsafe { bytes(data, len) },
+        unsafe { stats.as_mut() },
+    ) else {
+        return CtSubmitResult::NotReady;
+    };
+    *stats = Default::default();
+    // SAFETY: the optional mask is valid for count bytes by contract.
+    let mask = unsafe { bytes(mask, count) }.unwrap_or_default();
+    match server
+        .handle
+        .video()
+        .submit_damage(data, width, height, stride, mask, audit, stats)
+    {
+        SubmitResult::Sent => CtSubmitResult::Sent,
+        _ => CtSubmitResult::NotReady,
     }
 }

@@ -23,7 +23,7 @@ protocol VirtualDisplayProvider {
     var isAvailable: Bool { get }
     /// Creates a display whose framebuffer is `widthPixels`×`heightPixels`. With `hiDPI` the
     /// desktop is half that in points (Retina), so text is rendered at 2×.
-    func create(widthPixels: Int, heightPixels: Int, hiDPI: Bool) async throws -> VirtualDisplay
+    func create(widthPixels: Int, heightPixels: Int, hiDPI: Bool, refreshRate: Int) async throws -> VirtualDisplay
 }
 
 enum VirtualDisplayError: Error, Equatable {
@@ -37,9 +37,9 @@ struct CGVirtualDisplayProvider: VirtualDisplayProvider {
 
     var isAvailable: Bool { NSClassFromString("CGVirtualDisplay") != nil }
 
-    func create(widthPixels: Int, heightPixels: Int, hiDPI: Bool) async throws -> VirtualDisplay {
+    func create(widthPixels: Int, heightPixels: Int, hiDPI: Bool, refreshRate: Int = 60) async throws -> VirtualDisplay {
         guard isAvailable else { throw VirtualDisplayError.unavailable }
-        let handle = try CGVirtualDisplayHandle(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI)
+        let handle = try CGVirtualDisplayHandle(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI, refreshRate: refreshRate)
         // The window server brings the display up asynchronously: wait until it is online *and*
         // has the requested size, so capture never starts against a half-configured display.
         for _ in 0..<60 {
@@ -70,12 +70,14 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
     private var display: CGVirtualDisplay?
     let displayID: CGDirectDisplayID
     private var hiDPI: Bool
+    private let refreshRate: Int
     private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "display")
 
     /// Largest framebuffer we allow (Display Control caps the client at 3840×2400).
     static let maxPixels = (width: 3840, height: 2400)
 
-    init(widthPixels: Int, heightPixels: Int, hiDPI: Bool) throws {
+    init(widthPixels: Int, heightPixels: Int, hiDPI: Bool, refreshRate: Int) throws {
+        self.refreshRate = refreshRate
         let created: (CGVirtualDisplay, CGDirectDisplayID)? = autoreleasepool {
             let descriptor = CGVirtualDisplayDescriptor()
             descriptor.queue = DispatchQueue(label: "dev.clawrdp.virtual-display")
@@ -88,7 +90,7 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
             descriptor.productID = Self.productID
             descriptor.serialNum = 1
             guard let display = CGVirtualDisplay(descriptor: descriptor),
-                  display.apply(Self.settings(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI))
+                  display.apply(Self.settings(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI, refreshRate: refreshRate))
             else { return nil }
             return (display, display.displayID)
         }
@@ -96,7 +98,7 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
         self.display = display
         self.displayID = id
         self.hiDPI = hiDPI
-        log.info("Virtual display \(id) \(widthPixels)x\(heightPixels) hiDPI=\(hiDPI)")
+        log.info("Virtual display \(id) \(widthPixels)x\(heightPixels) hiDPI=\(hiDPI) requestedHz=\(refreshRate)")
     }
 
     deinit { invalidate() }
@@ -105,8 +107,9 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
         // Measured on macOS 15.6: Retina→Retina, 1x→1x and 1x→Retina apply in place, but
         // Retina→1x keeps Retina semantics (2560×1600@2x → "1920×1200" became 960×600).
         guard let display, !(self.hiDPI && !hiDPI) else { return false }
+        if self.hiDPI == hiDPI && hasSize(widthPixels, heightPixels) { return true }
         let applied = autoreleasepool {
-            display.apply(Self.settings(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI))
+            display.apply(Self.settings(widthPixels: widthPixels, heightPixels: heightPixels, hiDPI: hiDPI, refreshRate: refreshRate))
         }
         guard applied else { return false }
         self.hiDPI = hiDPI
@@ -133,12 +136,12 @@ final class CGVirtualDisplayHandle: VirtualDisplay, @unchecked Sendable {
     }
 
     /// One mode: with HiDPI the mode is in points (half the pixels), as the window server expects.
-    static func settings(widthPixels: Int, heightPixels: Int, hiDPI: Bool) -> CGVirtualDisplaySettings {
+    static func settings(widthPixels: Int, heightPixels: Int, hiDPI: Bool, refreshRate: Int = 60) -> CGVirtualDisplaySettings {
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = hiDPI ? 1 : 0
         let divisor = hiDPI ? 2 : 1
         settings.modes = [CGVirtualDisplayMode(width: UInt32(widthPixels / divisor),
-                                               height: UInt32(heightPixels / divisor), refreshRate: 60)]
+                                               height: UInt32(heightPixels / divisor), refreshRate: Double(refreshRate))]
         return settings
     }
 

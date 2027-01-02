@@ -67,12 +67,16 @@ struct TunnelQueues {
     outbound_bytes: usize,
     inbound: Vec<Vec<u8>>,
     inbound_bytes: usize,
+    retired: bool,
+    draining: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Tunnel(Mutex<TunnelQueues>);
+pub(crate) struct Tunnel(Mutex<TunnelQueues>, std::sync::atomic::AtomicU8);
 
 impl Tunnel {
+    pub(crate) fn pressure(&self) -> u8 { self.1.load(Ordering::Relaxed) }
+
     pub(crate) fn state(&self) -> TunnelState {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).state
     }
@@ -86,6 +90,22 @@ impl Tunnel {
         Ok(())
     }
 
+    // A graphics DVC and its transport have different lifetimes. Stop
+    // accepting graphics but finish already serialized TLS records and
+    // service transport ACKs/keepalives until the RDP session ends.
+    pub(crate) fn retire_graphics(&self) {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.retired = true;
+        q.outbound.clear();
+        q.outbound_bytes = 0;
+        q.inbound.clear();
+        q.inbound_bytes = 0;
+    }
+
+    pub(crate) fn draining(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).draining
+    }
+
     pub(crate) fn close(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = TunnelQueues {
             state: TunnelState::Closed,
@@ -97,7 +117,7 @@ impl Tunnel {
     pub(crate) fn send(&self, packets: Vec<Vec<u8>>) -> bool {
         let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let size: usize = packets.iter().map(Vec::len).sum();
-        if queue.state != TunnelState::Ready || size > DVC_LIMIT_BYTES - queue.outbound_bytes {
+        if queue.retired || queue.state != TunnelState::Ready || size > DVC_LIMIT_BYTES - queue.outbound_bytes {
             return false;
         }
         queue.outbound_bytes += size;
@@ -126,6 +146,7 @@ impl Tunnel {
 
     fn push_inbound(&self, packet: Vec<u8>) -> Result<(), String> {
         let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.retired { return Ok(()); }
         if queue.state != TunnelState::Ready || packet.len() > DVC_LIMIT_BYTES - queue.inbound_bytes {
             return Err("unexpected UDP data or inbound queue overflow".into());
         }
@@ -287,7 +308,8 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
     let mut next_retransmit = handshake_started + RETRANSMIT_INTERVAL;
 
     // -- Phase 3: TLS over the reliable channel (stream TLS, memory-BIO bridging).
-    let io = TunnelIo::new(syn.mtu, rudp.data_overhead());
+    let mut io = TunnelIo::new(syn.mtu, rudp.data_overhead());
+    io.tunnel = Some(Arc::clone(&expected.tunnel));
     let ssl = Ssl::new(ctx).map_err(|e| format!("SSL_new: {e}"))?;
     let mut tls = SslStream::new(ssl, io).map_err(|e| format!("SslStream: {e}"))?;
 
@@ -322,6 +344,12 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
     let mut last_rx = Instant::now();
     let mut last_keepalive = last_rx;
     let mut last_send_progress = Instant::now();
+    let mut last_backlog_log = last_send_progress;
+    let mut last_report = last_send_progress;
+    let mut sample_at = last_report;
+    let mut baseline = (0u64, 0u64);
+    let mut congestion = DeliveryPressure::default();
+    let mut backlog_start = None;
     let mut logged_data = false;
     let mut logged_data_ack = false;
     let mut sent_dvc = false;
@@ -375,6 +403,8 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
         }
 
         let pending_before = rudp.unacked_count();
+        let pacing = !tls.get_ref().outbound.is_empty() && rudp.can_send()
+            && pending_before < tls.get_ref().budget.window;
         // Deliver any datagrams that arrived while we processed TLS.
         if pump_socket(
             socket,
@@ -382,12 +412,44 @@ fn run_expected_tunnel(socket: &UdpSocket, ctx: &SslContext, expected: &Expected
             &mut rudp,
             tls.get_mut(),
             &mut next_retransmit,
-            Duration::from_millis(20),
+            Duration::from_millis(if pacing { 2 } else { 20 }),
         )? {
             last_rx = Instant::now();
         }
 
         let pending_after = rudp.unacked_count();
+        tls.get_mut().budget.acknowledge(pending_before.saturating_sub(pending_after));
+        // Distinguish a blocked send window from a client that accepts
+        // datagrams but never acknowledges the graphics frame.
+        let queued = tls.get_ref().outbound.len();
+        if sample_at.elapsed() >= Duration::from_millis(200) {
+            let io = tls.get_ref();
+            expected.tunnel.0.lock().unwrap_or_else(|e| e.into_inner()).draining =
+                (queued > 0 || pending_after > 0) && last_send_progress.elapsed() < Duration::from_millis(600);
+            let sent = io.sent - baseline.0;
+            let retries = io.retries - baseline.1;
+            baseline = (io.sent, io.retries);
+            let level = congestion.sample(sent, retries, queued, io.budget.window,
+                pending_after != 0 && last_send_progress.elapsed() > Duration::from_millis(250));
+            expected.tunnel.1.store(level, Ordering::Relaxed);
+            sample_at = Instant::now();
+        }
+        if last_report.elapsed() >= Duration::from_secs(5) {
+            let io = tls.get_ref();
+            info!(sent = io.sent, retries = io.retries, queued, unacked = pending_after,
+                  cwnd = io.budget.window, "UDP datagram totals");
+            last_report = Instant::now();
+        }
+        if queued == 0 && pending_after == 0 {
+            backlog_start = None;
+        } else if backlog_start.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(500)
+            && last_backlog_log.elapsed() >= Duration::from_secs(1)
+        {
+            info!(request_id = expected.request_id, queued, unacked = pending_after, cwnd = tls.get_ref().budget.window,
+                window_open = rudp.can_send(), rx_age_ms = ?last_rx.elapsed().as_millis(),
+                progress_age_ms = ?last_send_progress.elapsed().as_millis(), "UDP send backlog");
+            last_backlog_log = Instant::now();
+        }
         if logged_data && !logged_data_ack && pending_after < pending_before {
             info!(%peer, version = syn.version, request_id = expected.request_id, "Peer acknowledged UDP data after DVC transmission");
             logged_data_ack = true;
@@ -493,7 +555,99 @@ fn process_tunnel_pdus(
 // TunnelIo: Read/Write bridge between the TLS stream and the RDPUDP2 channel.
 // ---------------------------------------------------------------------------
 
+// A queue of 30 datagrams drains quickly with a 60-packet window,
+// but represents many RTTs after a loss. Require persistent window debt.
+#[derive(Default)]
+struct DeliveryPressure {
+    debt: u8,
+    level: u8,
+    clean: u8,
+}
+
+impl DeliveryPressure {
+    fn sample(&mut self, sent: u64, retries: u64, queued: usize, window: usize, stalled: bool) -> u8 {
+        self.debt = if queued > window * 2 { self.debt.saturating_add(1) } else { 0 };
+        let next = if stalled || self.debt >= 3 || retries >= 3 && retries * 10 >= sent { 2 }
+            else if self.debt >= 2 || retries >= 2 && retries * 25 >= sent { 1 }
+            else { 0 };
+        if next >= self.level {
+            self.level = next;
+            self.clean = 0;
+        } else {
+            self.clean += 1;
+            if self.clean >= 2 { self.level -= 1; self.clean = 0; }
+        }
+        self.level
+    }
+}
+
+#[test]
+fn pressure_tracks_flights_not_just_bytes() {
+    let mut c = DeliveryPressure::default();
+    for _ in 0..5 { assert_eq!(c.sample(64, 0, 30, 64, false), 0); }
+    for expected in [0, 1, 2] { assert_eq!(c.sample(8, 0, 30, 6, false), expected); }
+    for expected in [2, 1, 1, 0] { assert_eq!(c.sample(40, 0, 0, 20, false), expected); }
+    assert_eq!(c.sample(1, 0, 0, 4, true), 2);
+}
+
+// Datagram budget on top of the peer's advertised flow-control window.
+// Grow by one per acknowledged window, halve once per loss episode.
+// Pace even a fully open window to avoid a 64-packet Wi-Fi burst.
+struct SendBudget {
+    window: usize,
+    credit: usize,
+    last_loss: Option<Instant>,
+    epoch: Instant,
+    burst: usize,
+}
+
+impl SendBudget {
+    fn new(now: Instant) -> Self {
+        Self { window: 12, credit: 0, last_loss: None, epoch: now, burst: 0 }
+    }
+
+    fn acknowledge(&mut self, count: usize) {
+        // Probe only on real ACKs. Stop exponential growth on the first
+        // loss or at 24 packets; peer window and burst limits always apply.
+        if self.last_loss.is_none() && self.window < 24 {
+            self.window = (self.window + count).min(24);
+            return;
+        }
+        self.credit += count;
+        if self.credit >= self.window {
+            self.credit = 0;
+            self.window = (self.window + 1).min(64);
+        }
+    }
+
+    fn loss(&mut self, now: Instant) {
+        if self.last_loss.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250)) {
+            self.window = (self.window / 2).max(4);
+            self.credit = 0;
+            self.last_loss = Some(now);
+        }
+    }
+
+    fn allowance(&mut self, now: Instant, pending: usize) -> usize {
+        if now.duration_since(self.epoch) >= Duration::from_millis(2) {
+            if now.duration_since(self.epoch) >= Duration::from_secs(2) && pending == 0 {
+                // Preserve a modest validated window over a desktop pause.
+                self.window = self.window.min(20);
+                self.credit = 0;
+            }
+            self.epoch = now;
+            self.burst = 0;
+        }
+        let burst_limit = (self.window / 2).clamp(2, 10);
+        self.window.saturating_sub(pending).min(burst_limit.saturating_sub(self.burst))
+    }
+}
+
 struct TunnelIo {
+    sent: u64,
+    retries: u64,
+    tunnel: Option<Arc<Tunnel>>,
+    budget: SendBudget,
     /// Ordered bytes from the client that TLS will read.
     inbox: Vec<u8>,
     /// TLS record bytes to send, segmented into UDP payloads on flush.
@@ -506,6 +660,10 @@ struct TunnelIo {
 impl TunnelIo {
     fn new(mtu: u16, data_overhead: usize) -> Self {
         Self {
+            sent: 0,
+            retries: 0,
+            tunnel: None,
+            budget: SendBudget::new(Instant::now()),
             inbox: Vec::new(),
             pending_out: Vec::new(),
             outbound: VecDeque::new(),
@@ -618,10 +776,15 @@ fn flush_outbound(
     io: &mut TunnelIo,
 ) -> usize {
     let mut sent = 0;
-    while rudp.can_send() {
+    if io.outbound.is_empty() { return 0; }
+    let mut allowance = io.budget.allowance(Instant::now(), rudp.unacked_count());
+    while allowance > 0 && rudp.can_send() {
         let Some(piece) = io.outbound.pop_front() else { break };
+        io.budget.burst += 1;
+        allowance -= 1;
         let dgram = rudp.send_data(&piece);
         if socket.send_to(&dgram, peer).is_ok() {
+            io.sent += 1;
             sent += 1;
         }
     }
@@ -641,7 +804,12 @@ fn pump_socket(
     let deadline = Instant::now() + wait;
     loop {
         let now = Instant::now();
-        for dgram in rudp.retransmit(now, next_retransmit) {
+        let retries = rudp.retransmit(now, next_retransmit);
+        if !retries.is_empty() {
+            io.retries += retries.len() as u64;
+            io.budget.loss(now);
+        }
+        for dgram in retries {
             socket.send_to(&dgram, peer).ok();
         }
         let mut buf = [0u8; 2048];
@@ -661,7 +829,12 @@ fn pump_socket(
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(format!("recv: {e}")),
         }
-        if Instant::now() >= deadline {
+        // Check the producer on each existing socket poll. A newly queued
+        // frame must not wait for a 20 ms idle read deadline at 60 Hz.
+        if Instant::now() >= deadline || (io.outbound.is_empty() && io.tunnel.as_ref().is_some_and(|t| {
+            let q = t.0.lock().unwrap_or_else(|e| e.into_inner());
+            q.state == TunnelState::Closed || !q.outbound.is_empty()
+        })) {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -673,6 +846,34 @@ mod tests {
     use super::*;
     use crate::rdpudp2::{data_datagram, seq16, short_ack};
     use std::net::{SocketAddr, UdpSocket};
+
+    #[test]
+    fn send_budget_paces_and_recovers_without_reducing_peer_safety() {
+        let t = Instant::now();
+        let mut b = SendBudget::new(t);
+        assert_eq!(b.allowance(t, 0), 6);
+        b.burst = 6;
+        assert_eq!(b.allowance(t, 0), 0);
+        assert_eq!(b.allowance(t + Duration::from_millis(2), 11), 1);
+        b.loss(t);
+        b.loss(t);
+        assert_eq!(b.window, 6);
+        assert_eq!(b.allowance(t + Duration::from_millis(4), 7), 0);
+        b.acknowledge(6);
+        assert_eq!(b.window, 7);
+        for _ in 0..90 { b.acknowledge(64); }
+        assert_eq!(b.window, 64);
+        assert_eq!(b.allowance(t + Duration::from_secs(3), 0), 10);
+        assert_eq!(b.window, 20);
+        let mut probe = SendBudget::new(t);
+        probe.acknowledge(6);
+        assert_eq!(probe.window, 18);
+        probe.acknowledge(18);
+        assert_eq!(probe.window, 24);
+        probe.loss(t);
+        probe.acknowledge(12);
+        assert_eq!(probe.window, 13);
+    }
 
     #[test]
     fn idle_udp_polls_do_not_reset_the_retransmit_deadline() {
@@ -1074,4 +1275,19 @@ mod tests {
         tunnel.close();
         srv_thread.join().unwrap();
     }
+}
+
+#[test]
+fn retired_dvc_does_not_kill_udp_or_accumulate_late_payloads() {
+    let t = Tunnel::default();
+    t.mark_ready().unwrap();
+    assert!(t.send(vec![vec![1]]));
+    t.push_inbound(vec![2]).unwrap();
+    t.retire_graphics();
+    assert_eq!(t.state(), TunnelState::Ready);
+    assert!(!t.send(vec![vec![3]]));
+    t.push_inbound(vec![4]).unwrap();
+    assert!(t.take_outbound().is_empty() && t.take_inbound().is_empty());
+    t.close();
+    assert_eq!(t.state(), TunnelState::Closed);
 }

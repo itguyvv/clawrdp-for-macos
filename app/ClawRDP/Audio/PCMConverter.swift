@@ -32,6 +32,8 @@ enum PCMConverter {
             flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &block) == noErr
         else { return nil }
 
+        // The pointers in the audio buffer list borrow the block storage.
+        defer { withExtendedLifetime(block) {} }
         let buffers = UnsafeMutableAudioBufferListPointer(list)
         let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
         let nonInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0

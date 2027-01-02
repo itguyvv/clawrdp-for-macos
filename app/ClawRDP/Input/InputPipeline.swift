@@ -21,9 +21,12 @@ final class InputPipeline: @unchecked Sendable {
     /// a video frame — this is what makes remote control feel 1:1.
     var cursorPositionEcho: ((Int, Int) -> Void)?
 
-    /// Called for every user input event. Input activity predicts an on-screen change,
-    /// so the video session boosts to its max frame rate BEFORE the change is captured.
-    var inputActivityHandler: (() -> Void)?
+    // Both replacement and invocation run on the input queue. Never read
+    // the main actor's current VideoSession from this queue.
+    private var activity: (@Sendable (ClientInput) -> Void)?
+    func setActivityHandler(_ handler: (@Sendable (ClientInput) -> Void)?) {
+        queue.async { [self] in activity = handler }
+    }
 
     /// Diagnostic only: log the first input events of each session.
     func resetDiagnostics() {
@@ -57,7 +60,7 @@ final class InputPipeline: @unchecked Sendable {
                 }
             }
             if trusted {
-                inputActivityHandler?()
+                activity?(input)
                 injector.handle(input)
                 publishPosition(while: input)
                 if case .touch(_, let flags, _, _) = input, flags & 0x0001 != 0 {

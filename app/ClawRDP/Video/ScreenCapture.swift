@@ -39,12 +39,15 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private let queue = DispatchQueue(label: "dev.clawrdp.capture", qos: .userInteractive)
-    private let onFrame: @Sendable (CVPixelBuffer, CMTime) -> Void
+    private let onFrame: @Sendable (CVPixelBuffer, CMTime, [CGRect]?) -> Void
     private let onStop: @Sendable (Error?) -> Void
     private var stream: SCStream?
-    /// Current configuration; `setFrameRate` updates it on `queue` and pushes a new
-    /// `SCStreamConfiguration` so capture only produces frames at the active rate.
-    private var configuration: Configuration?
+    // Lifecycle calls are serialized by VideoSession. Only the capture queue
+    // touches outputID and damageValid, including the stop/resume barrier.
+    private var outputID: ObjectIdentifier?
+    private var saved: (Configuration, CGDirectDisplayID, SCContentFilter)?
+    private var damageValid = false
+    private var nativeRawSize: CGSize?
     /// Callback accounting for black-box diagnosis of "picture froze" reports. ScreenCaptureKit
     /// keeps calling the stream output every frame interval even for a static screen, with
     /// `.idle` status; only `.complete` buffers are forwarded. If the counters stop moving,
@@ -63,7 +66,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private let log = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
     private static let log2 = Logger(subsystem: "dev.clawrdp.ClawRDP", category: "capture")
 
-    init(onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void,
+    init(onFrame: @escaping @Sendable (CVPixelBuffer, CMTime, [CGRect]?) -> Void,
          onStop: @escaping @Sendable (Error?) -> Void) {
         self.onFrame = onFrame
         self.onStop = onStop
@@ -141,49 +144,79 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
         guard let display = found else { throw CaptureError.noDisplay }
         let filter = SCContentFilter(display: display, excludingWindows: [])
+        saved = (config, displayID, filter)
+        try await activate(config, displayID: displayID, filter: filter)
+    }
+
+    // Called only by the same demand task that owns stop/resume.
+    func updateRate(_ rate: Int) async throws {
+        guard let stream, let (previous, id, filter) = saved else { return }
+        var config = previous
+        config.frameRate = rate
+        try await stream.updateConfiguration(Self.streamConfiguration(config))
+        saved = (config, id, filter)
+    }
+
+    func resume(refreshFilter: Bool = false) async throws {
+        guard stream == nil else { return }
+        guard let (config, id, filter) = saved else { throw CaptureError.noDisplay }
+        if refreshFilter {
+            try await start(config, displayID: id)
+        } else {
+            try await activate(config, displayID: id, filter: filter)
+        }
+    }
+
+    private func activate(_ config: Configuration, displayID: CGDirectDisplayID,
+                          filter: SCContentFilter) async throws {
         let properties = Self.streamConfiguration(config)
         let stream = SCStream(filter: filter, configuration: properties, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        self.configuration = config
-        try await stream.startCapture()
-        self.stream = stream
-        log.info("Capturing display \(display.displayID) → \(config.codedWidth)x\(config.codedHeight) at \(config.frameRate) fps, queue depth \(properties.queueDepth)")
-    }
-
-    /// Switches capture between 30 and 60 fps (adaptive frame rate). Runs on the capture queue;
-    /// the stream keeps delivering frames at the old rate until ScreenCaptureKit applies it.
-    func setFrameRate(_ frameRate: Int) {
-        queue.async { [weak self] in
-            guard let self, var config = self.configuration, config.frameRate != frameRate,
-                  let stream = self.stream else { return }
-            config.frameRate = frameRate
-            self.configuration = config
-            stream.updateConfiguration(Self.streamConfiguration(config)) { [weak self] error in
-                if let error {
-                    self?.log.notice("updateConfiguration(\(frameRate) fps): \(error.localizedDescription, privacy: .public)")
-                } else {
-                    self?.log.info("Capture frame rate → \(frameRate) fps")
-                }
-            }
+        // SCK damage is expressed in pixels, while virtual Retina bounds use points.
+        // Trust hints only when the captured framebuffer maps exactly to the output.
+        let scale = CGFloat(filter.pointPixelScale)
+        let native = CGSize(width: config.displaySize.width * scale, height: config.displaySize.height * scale)
+        let output = CGSize(width: config.contentWidth, height: config.contentHeight)
+        if config.pixelFormat == kCVPixelFormatType_32BGRA {
+            nativeRawSize = (native == output && config.contentRect == CGRect(origin: .zero, size: output)) ? output : nil
+            let enabled = nativeRawSize != nil
+            log.info("Raw damage mapping enabled=\(enabled, privacy: .public) scale=\(scale, privacy: .public)")
         }
+        let identity = ObjectIdentifier(stream)
+        queue.sync {
+            damageValid = false
+            outputID = identity
+        }
+        do {
+            try await stream.startCapture()
+        } catch {
+            queue.sync { outputID = nil }
+            try? stream.removeStreamOutput(self, type: .screen)
+            throw error
+        }
+        self.stream = stream
+        log.info("Capturing display \(displayID) → \(config.codedWidth)x\(config.codedHeight) at \(config.frameRate) fps, queue depth \(properties.queueDepth)")
     }
 
     func stop() async {
         guard let stream else { return }
         self.stream = nil
+        queue.sync { outputID = nil }
         do {
             try await stream.stopCapture()
         } catch {
             log.notice("stopCapture: \(error.localizedDescription, privacy: .public)")
         }
+        try? stream.removeStreamOutput(self, type: .screen)
     }
 
     var stats: Stats { statsLock.withLock { _stats } }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard type == .screen else { return }
-        let status = Self.frameStatus(sampleBuffer)
+        guard type == .screen, outputID == ObjectIdentifier(stream) else { return }
+        let info = Self.frameInfo(sampleBuffer)
+        let status = (info?[.status] as? Int).flatMap(SCFrameStatus.init(rawValue:))
         let valid = sampleBuffer.isValid
         let image = valid && status == .complete ? sampleBuffer.imageBuffer : nil
         statsLock.withLock {
@@ -196,16 +229,23 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             case .some: _stats.otherStatus += 1
             }
         }
-        guard let pixelBuffer = image else { return }
-        onFrame(pixelBuffer, sampleBuffer.presentationTimeStamp)
+        guard let pixelBuffer = image else {
+            if !valid || status != .idle { damageValid = false }
+            return
+        }
+        var rects: [CGRect]?
+        if damageValid, let size = nativeRawSize,
+           CVPixelBufferGetWidth(pixelBuffer) == Int(size.width),
+           CVPixelBufferGetHeight(pixelBuffer) == Int(size.height) {
+            rects = RawDamage.rectangles(info?[.dirtyRects])
+        }
+        damageValid = true
+        onFrame(pixelBuffer, sampleBuffer.presentationTimeStamp, rects)
     }
 
-    private static func frameStatus(_ sampleBuffer: CMSampleBuffer) -> SCFrameStatus? {
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-                as? [[SCStreamFrameInfo: Any]],
-              let raw = attachments.first?[.status] as? Int,
-              let status = SCFrameStatus(rawValue: raw) else { return nil }
-        return status
+    private static func frameInfo(_ sampleBuffer: CMSampleBuffer) -> [SCStreamFrameInfo: Any]? {
+        (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]])?.first
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -215,6 +255,6 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Only `.complete` frames carry new content; `.idle` means nothing changed.
     static func isComplete(_ sampleBuffer: CMSampleBuffer) -> Bool {
-        frameStatus(sampleBuffer) == .complete
+        (frameInfo(sampleBuffer)?[.status] as? Int) == SCFrameStatus.complete.rawValue
     }
 }

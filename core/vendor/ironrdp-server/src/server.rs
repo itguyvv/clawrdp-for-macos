@@ -441,6 +441,16 @@ pub enum TransportTls {
     AlreadyDone,
 }
 
+#[cfg(feature = "egfx")]
+#[derive(Clone, Copy, Debug)]
+enum TcpRecovery {
+    Normal,
+    Closing(std::time::Instant),
+    Awaiting(u32, std::time::Instant),
+    Bitmap(u32),
+}
+
+
 /// RDP Server
 ///
 /// A server is created to listen for connections.
@@ -508,6 +518,9 @@ pub struct RdpServer {
     handler: SharedInputHandler,
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     static_channels: StaticChannelSet,
+    audio_waves: u64,
+    audio_stale: u64,
+    audio_confirms: u64,
     sound_factory: Option<Box<dyn SoundServerFactory>>,
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     echo_handle: EchoServerHandle,
@@ -517,6 +530,16 @@ pub struct RdpServer {
     gfx_handle: Option<crate::gfx::GfxServerHandle>,
     #[cfg(feature = "egfx")]
     udp_graphics: Option<GraphicsTransport>,
+    #[cfg(feature = "egfx")]
+    recovery: TcpRecovery,
+    #[cfg(feature = "egfx")]
+    first_wait: Option<std::time::Instant>,
+    #[cfg(feature = "egfx")]
+    writing_graphics: bool,
+    #[cfg(feature = "egfx")]
+    tcp_progress: Option<(u64, std::time::Instant)>,
+    #[cfg(feature = "egfx")]
+    retired_tcp: Option<u32>,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     creds: Option<Credentials>,
@@ -548,11 +571,16 @@ pub struct RdpServer {
     autodetect_rtt: Arc<AtomicU32>,
 }
 
+#[path = "live_audio.rs"]
+mod live_audio;
+pub use live_audio::LiveAudio;
+
 #[derive(Debug)]
 pub enum ServerEvent {
     Quit(String),
     Clipboard(ClipboardMessage),
     Rdpsnd(RdpsndServerMessage),
+    LiveAudio(Arc<LiveAudio>),
     Echo(EchoServerMessage),
     SetCredentials(Credentials),
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
@@ -584,6 +612,46 @@ enum RunState {
 
 #[cfg(all(test, feature = "egfx"))]
 mod udp_graphics_tests {
+    #[test]
+    fn bounded_audio_discards_old_waves_even_across_batches() {
+        let q = std::sync::Arc::new(super::LiveAudio::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let period = Duration::from_millis(20);
+        for i in 0..100 { assert!(q.push(&[1, 2], i, period, &tx)); }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        let mut events = Vec::new();
+        let now = std::time::Instant::now();
+        let (next, skipped) = q.poll(now, &mut events);
+        assert_eq!(skipped, 92);
+        assert!(events.is_empty());
+        let deadline = next.unwrap();
+        assert_eq!(q.poll(deadline, &mut events).0.unwrap(), deadline + period);
+        assert_eq!(events.len(), 1);
+        assert_eq!(q.poll(deadline + Duration::from_secs(1), &mut events), (None, 7));
+        assert!(q.push(&[0, 1], 100, period, &tx));
+        assert!(rx.try_recv().is_ok());
+    }
+    #[test]
+    fn audio_recovers_from_blocked_write_without_flushing_a_burst() {
+        let q = Arc::new(super::LiveAudio::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut events = Vec::new();
+        let period = Duration::from_millis(20);
+        for n in 0..3 { assert!(q.push(&[0; 4], n * 20, period, &tx)); }
+        let first = q.poll(std::time::Instant::now(), &mut events).0.unwrap();
+        q.poll(first, &mut events);
+        let late = first + Duration::from_millis(28);
+        q.written(late);
+        let next = q.poll(late, &mut events).0.unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(next >= late + Duration::from_millis(15));
+        q.poll(next, &mut events);
+        assert_eq!(events.len(), 2);
+        q.clear();
+        assert_eq!(q.poll(next + period, &mut events), (None, 0));
+        assert_eq!(events.len(), 2);
+    }
     use super::*;
     use ironrdp_dvc::pdu::{
         CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
@@ -625,7 +693,58 @@ mod udp_graphics_tests {
     }
 
     #[tokio::test]
+    async fn slow_graphics_writer_does_not_block_keyboard_or_mouse() {
+        use crate::handler::{KeyboardEvent, MouseEvent};
+        use ironrdp_pdu::input::{MousePdu, mouse::PointerFlags, fast_path::KeyboardFlags};
+        use tokio::io::AsyncReadExt as _;
+        struct Input(mpsc::UnboundedSender<u8>);
+        impl RdpServerInputHandler for Input {
+            fn keyboard(&mut self, _: KeyboardEvent) { self.0.send(1).unwrap(); }
+            fn mouse(&mut self, _: MouseEvent) { self.0.send(2).unwrap(); }
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut server = RdpServer::builder().with_addr(([127,0,0,1], 0)).with_no_security()
+            .with_input_handler(Input(tx)).with_no_display().build();
+        server.static_channels.insert(dvc::DrdynvcServer::new());
+        server.static_channels.attach_channel_id(core::any::TypeId::of::<dvc::DrdynvcServer>(), 1006);
+        let (mut client, mut reader) = tokio::io::duplex(256);
+        let (mut sink, mut writer) = tokio::io::duplex(1);
+        let mut r = TokioFramed::new(&mut reader);
+        let mut w = TokioFramed::new(&mut writer);
+        let encoder = UpdateEncoder::new(DesktopSize { width: 64, height: 64 },
+            CmdFlags::empty(), UpdateEncoderCodecs::new(), server.opts.max_request_size).unwrap();
+        server.ev_sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+            channel_id: 0, messages: vec![SvcMessage::from(vec![1u8; 1024])],
+        })).unwrap();
+        let verify = async {
+            // Consume one byte only. The remaining graphics write cannot complete.
+            sink.read_u8().await.unwrap();
+            let input = FastPathInput::new(vec![
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 12),
+                FastPathInputEvent::MouseEvent(MousePdu { flags: PointerFlags::MOVE,
+                    number_of_wheel_rotation_units: 0, x_position: 24, y_position: 12 }),
+            ]).unwrap();
+            client.write_all(&encode_vec(&input).unwrap()).await.unwrap();
+            assert_eq!(rx.recv().await, Some(1));
+            assert_eq!(rx.recv().await, Some(2));
+        };
+        tokio::select! {
+            outcome = server.client_loop(&mut r, &mut w, 1003, 1002, None, encoder) => panic!("{outcome:?}"),
+            result = tokio::time::timeout(Duration::from_millis(500), verify) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
     async fn soft_sync_routes_raw_dvc_and_loss_reopens_graphics_over_tcp() {
+        exercise_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn healthy_tunnel_with_stalled_frame_acks_reopens_graphics_over_tcp() {
+        exercise_recovery(true).await;
+    }
+
+    async fn exercise_recovery(stalled: bool) {
         let mut server = RdpServer::builder()
             .with_addr(([127, 0, 0, 1], 0)).with_no_security().with_no_input().with_no_display()
             .with_gfx_factory(Some(Box::new(TestFactory))).build();
@@ -648,6 +767,19 @@ mod udp_graphics_tests {
         let mut write = TokioFramed::new(write);
 
         server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert!(server.udp_graphics.as_ref().unwrap().outgoing_udp().is_none());
+        {
+            use ironrdp_egfx::pdu::{GfxPdu, FrameAcknowledgePdu, QueueDepth, CapabilitiesV10Flags};
+            use dvc::DvcProcessor;
+            let mut gfx = server.gfx_handle.as_ref().unwrap().lock().unwrap();
+            let caps = CapabilitiesAdvertisePdu::from_typed(&[GfxCapability::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE }]);
+            gfx.process(0, &encode_vec(&GfxPdu::CapabilitiesAdvertise(caps)).unwrap()).unwrap();
+            let surface = gfx.create_surface(4, 4).unwrap();
+            let frame_id = gfx.send_uncompressed_frame(surface, &[0; 64], 4, 4, 0).unwrap();
+            let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu { frame_id, total_frames_decoded: 1, queue_depth: QueueDepth::Unavailable });
+            gfx.process(0, &encode_vec(&ack).unwrap()).unwrap();
+        }
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
         assert_eq!(read_tcp_dvc(&mut read).await, soft_sync::request(0));
         assert!(server.handle_graphics_transport_pdu(&client_svc(&[0x90, 0, 1, 0, 0, 0, 1, 0, 0, 0])));
         let packet = vec![0x30, 0, 0x7f];
@@ -657,9 +789,34 @@ mod udp_graphics_tests {
         server.dispatch_server_events(&mut events, &mut write, 1002, None).await.unwrap();
         assert_eq!(tunnel.take_outbound(), vec![packet.clone()]);
 
-        tunnel.close();
+        if stalled {
+            {
+                let mut gfx = server.gfx_handle.as_ref().unwrap().lock().unwrap();
+                for _ in 0..3 {
+                    gfx.send_uncompressed_frame(0, &[0; 64], 4, 4, 0).unwrap();
+                }
+                assert_eq!(gfx.frames_in_flight(), 3);
+            }
+            let before = std::time::Instant::now() - Duration::from_secs(3);
+            assert!(!server.udp_graphics.as_mut().unwrap().stalled(before, 1, true));
+            server.display_suppressed.store(true, Ordering::Relaxed);
+            server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+            assert_eq!(server.udp_graphics.as_ref().unwrap().outgoing_udp(), Some(0));
+            server.display_suppressed.store(false, Ordering::Relaxed);
+            server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+            assert_eq!(server.udp_graphics.as_ref().unwrap().outgoing_udp(), Some(0));
+            tokio::time::sleep(Duration::from_millis(2020)).await;
+            assert_eq!(tunnel.state(), crate::udp_transport::TunnelState::Ready);
+        } else {
+            tunnel.close();
+        }
         server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert!(server.gfx_handle.is_none());
+        if stalled { assert_eq!(tunnel.state(), crate::udp_transport::TunnelState::Ready); }
         assert_eq!(read_tcp_dvc(&mut read).await, [0x40, 0]);
+        server.recovery = TcpRecovery::Closing(std::time::Instant::now());
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert_eq!(server.gfx_handle.as_ref().unwrap().lock().unwrap().frames_in_flight(), 0);
         let tcp_create = read_tcp_dvc(&mut read).await;
         let DrdynvcServerPdu::Create(create) = decode(&tcp_create).unwrap() else { panic!("expected new EGFX DVC") };
         let new_channel = create.channel_id();
@@ -675,6 +832,43 @@ mod udp_graphics_tests {
         server.dispatch_server_events(&mut events, &mut write, 1002, None).await.unwrap();
         assert_eq!(read_tcp_dvc(&mut read).await, packet);
         assert!(tunnel.take_outbound().is_empty());
+        if !stalled {
+            use ironrdp_egfx::pdu::{GfxPdu, FrameAcknowledgePdu, QueueDepth, CapabilitiesV10Flags};
+            use dvc::DvcProcessor;
+            {
+                let mut gfx = server.gfx_handle.as_ref().unwrap().lock().unwrap();
+                let caps = CapabilitiesAdvertisePdu::from_typed(&[GfxCapability::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE }]);
+                gfx.process(new_channel, &encode_vec(&GfxPdu::CapabilitiesAdvertise(caps)).unwrap()).unwrap();
+                let surface = gfx.create_surface(4, 4).unwrap();
+                let frame_id = gfx.send_uncompressed_frame(surface, &[0; 64], 4, 4, 0).unwrap();
+                let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+                    frame_id, total_frames_decoded: 1, queue_depth: QueueDepth::Unavailable,
+                });
+                gfx.process(new_channel, &encode_vec(&ack).unwrap()).unwrap();
+            }
+            server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+            assert!(matches!(server.recovery, TcpRecovery::Normal));
+            let expired = std::time::Instant::now() - Duration::from_secs(5);
+            {
+                let mut gfx = server.gfx_handle.as_ref().unwrap().lock().unwrap();
+                gfx.send_uncompressed_frame(0, &[0; 64], 4, 4, 0).unwrap();
+            }
+            server.tcp_progress = Some((1, expired));
+            server.display_suppressed.store(true, Ordering::Relaxed);
+            server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+            assert!(server.tcp_progress.is_none());
+            server.display_suppressed.store(false, Ordering::Relaxed);
+            server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+            server.tcp_progress.as_mut().unwrap().1 = expired;
+            server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+            assert_eq!(server.retired_tcp, Some(new_channel));
+            assert!(matches!(server.recovery, TcpRecovery::Closing(_)));
+            return;
+        }
+        server.recovery = TcpRecovery::Awaiting(new_channel, std::time::Instant::now());
+        server.udp_graphics_tick(&mut write, 1002).await.unwrap();
+        assert!(matches!(server.recovery, TcpRecovery::Bitmap(_)));
+        assert!(server.handle_graphics_transport_pdu(&client_svc(&packet)));
     }
 }
 
@@ -710,6 +904,9 @@ impl RdpServer {
             handler: Arc::new(std::sync::Mutex::new(handler)),
             display: Arc::new(Mutex::new(display)),
             static_channels: StaticChannelSet::new(),
+            audio_waves: 0,
+            audio_stale: 0,
+            audio_confirms: 0,
             sound_factory,
             cliprdr_factory,
             echo_handle: EchoServerHandle::new(ev_sender.clone()),
@@ -719,6 +916,16 @@ impl RdpServer {
             gfx_handle: None,
             #[cfg(feature = "egfx")]
             udp_graphics: None,
+            #[cfg(feature = "egfx")]
+            recovery: TcpRecovery::Normal,
+            #[cfg(feature = "egfx")]
+            first_wait: None,
+            #[cfg(feature = "egfx")]
+            writing_graphics: false,
+            #[cfg(feature = "egfx")]
+            tcp_progress: None,
+            #[cfg(feature = "egfx")]
+            retired_tcp: None,
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             creds: None,
@@ -1006,7 +1213,7 @@ impl RdpServer {
         // `set_display_suppressed_handle()`.
         self.display_suppressed.store(false, Ordering::Relaxed);
         #[cfg(feature = "egfx")]
-        { self.udp_graphics = None; }
+        { self.udp_graphics = None; self.recovery = TcpRecovery::Normal; self.first_wait = None; self.writing_graphics = false; self.tcp_progress = None; self.retired_tcp = None; }
 
         let framed = TokioFramed::new(stream);
 
@@ -1101,7 +1308,7 @@ impl RdpServer {
 
         let finalized = self.accept_finalize(framed, acceptor, peer_ip).await;
         #[cfg(feature = "egfx")]
-        { self.udp_graphics = None; }
+        { self.udp_graphics = None; self.recovery = TcpRecovery::Normal; self.first_wait = None; self.writing_graphics = false; self.tcp_progress = None; self.retired_tcp = None; }
         let framed = finalized?;
         debug!("Shutting down {}", shutdown_label);
         let (mut inner, _) = framed.into_inner();
@@ -1229,7 +1436,7 @@ impl RdpServer {
         match action {
             Action::FastPath => {
                 let input = decode(&bytes)?;
-                self.handle_fastpath(input).await;
+                Self::deliver_input(&self.handler, input);
             }
 
             Action::X224 => {
@@ -1324,22 +1531,14 @@ impl RdpServer {
         user_channel_id: u16,
         message_channel_id: Option<u16>,
     ) -> Result<RunState> {
-        // Avoid wave messages queuing up and causing extra delay. When a
-        // batch carries more than `WAVE_KEEP` waves, drop the OLDEST ones
-        // and keep the most recent — playing stale audio just bakes the
-        // latency in permanently, so a one-time dispatch stall (e.g. a video
-        // encode holding the server lock) would otherwise become a permanent
-        // audio offset.
-        //
-        // This is still a naive solution; better long-term: compute the
-        // actual delay, add IO priority, encode audio, use UDP, etc. 4 frames
-        // is roughly low hundreds of ms in regular setups.
+        // Only direct (unpaced) API callers can supply multiple waves here.
         const WAVE_KEEP: usize = 4;
         let wave_total = events
             .iter()
             .filter(|e| matches!(e, ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(..))))
             .count();
         let mut wave_skip = wave_total.saturating_sub(WAVE_KEEP);
+        self.audio_stale += wave_skip as u64;
         for event in events.drain(..) {
             trace!(?event, "Dispatching");
             match event {
@@ -1353,11 +1552,14 @@ impl RdpServer {
                 ServerEvent::SetCredentials(creds) => {
                     self.set_credentials(Some(creds));
                 }
+                ServerEvent::LiveAudio(_) => unreachable!("audio wakeups handled by event loop"),
                 ServerEvent::Rdpsnd(s) => {
+                    // A graphics channel reset leaves the RDPSND SVC open.
                     let Some(rdpsnd) = self.get_svc_processor::<RdpsndServer>() else {
                         warn!("No rdpsnd channel, dropping event");
                         continue;
                     };
+                    let wave = matches!(s, RdpsndServerMessage::Wave(..));
                     let msgs = match s {
                         RdpsndServerMessage::Wave(data, ts) => {
                             if wave_skip > 0 {
@@ -1380,6 +1582,13 @@ impl RdpServer {
                         .context("SVC channel not found")?;
                     let data = server_encode_svc_messages(msgs.into(), channel_id, user_channel_id)?;
                     writer.write_all(&data).await?;
+                    if wave {
+                        self.audio_waves += 1;
+                        if self.audio_waves == 1 || self.audio_waves % 250 == 0 {
+                            info!(waves = self.audio_waves, stale = self.audio_stale,
+                                  confirms = self.audio_confirms, "RDPSND queued");
+                        }
+                    }
                 }
                 ServerEvent::Clipboard(c) => {
                     let Some(cliprdr) = self.get_svc_processor::<CliprdrServer>() else {
@@ -1439,6 +1648,7 @@ impl RdpServer {
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { channel_id, messages } => {
+                        if matches!(self.recovery, TcpRecovery::Bitmap(_) | TcpRecovery::Closing(_)) { continue; }
                         if let Some(udp) = &self.udp_graphics {
                             if self.egfx_channel() != Some(channel_id) {
                                 // The old channel can still have producer events queued. A new
@@ -1515,6 +1725,10 @@ impl RdpServer {
         use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
 
+        if soft_sync::cooling_down(peer_ip, std::time::Instant::now()) {
+            info!("Recent graphics tunnel failure for this peer; keeping this connection on TCP");
+            return Ok(None);
+        }
         let mut request_id_bytes = [0; 4];
         let mut security_cookie = [0; 16];
         openssl::rand::rand_bytes(&mut request_id_bytes)?;
@@ -1535,7 +1749,9 @@ impl RdpServer {
             info!("UDP already reserved for another connection; graphics stay on TCP");
             return Ok(None);
         };
-        self.udp_graphics = Some(GraphicsTransport::new(request_id, tunnel));
+        let mut graphics = GraphicsTransport::new(request_id, tunnel);
+        graphics.peer = peer_ip;
+        self.udp_graphics = Some(graphics);
         writer.write_all(&message).await?;
         info!(request_id, "Multitransport Request sent before Demand Active (reliable UDP; EGFX remains on TCP pending Soft-Sync)");
         Ok(Some(request_id))
@@ -1543,55 +1759,162 @@ impl RdpServer {
 
     #[cfg(feature = "egfx")]
     async fn udp_graphics_tick(&mut self, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
-        let Some(udp) = self.udp_graphics.as_ref() else { return Ok(()) };
         let now = std::time::Instant::now();
+        match self.recovery {
+            TcpRecovery::Normal => {}
+            TcpRecovery::Bitmap(_) => return Ok(()),
+            TcpRecovery::Closing(deadline) => {
+                if now < deadline { return Ok(()); }
+                let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+                let (bridge, handle) = self.gfx_factory.as_ref().and_then(|factory| factory.build_server_with_handle())
+                    .context("cannot recreate EGFX bridge on TCP")?;
+                let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+                let request = drdynvc.create_channel(bridge)?;
+                let raw = request.encode_unframed_pdu()?;
+                let dvc::pdu::DrdynvcServerPdu::Create(create) = decode(&raw)? else { bail!("expected EGFX CREATE") };
+                let id = create.channel_id();
+                self.gfx_handle = Some(handle);
+                self.recovery = TcpRecovery::Awaiting(id, now + Duration::from_secs(4));
+                writer.write_all(&server_encode_svc_messages(vec![request], static_id, user_channel_id)?).await?;
+                info!(id, "Requested replacement TCP EGFX channel");
+                return Ok(());
+            }
+            TcpRecovery::Awaiting(id, deadline) => {
+                if self.display_suppressed.load(Ordering::Relaxed) {
+                    self.recovery = TcpRecovery::Awaiting(id, now + Duration::from_secs(4));
+                    return Ok(());
+                }
+                let ready = self.gfx_handle.as_ref().is_some_and(|handle| handle.lock().is_ok_and(|gfx| {
+                    let (acked, suspended) = gfx.frame_ack_progress();
+                    gfx.is_ready() && (acked > 0 || suspended)
+                }));
+                if ready {
+                    info!(id, "TCP EGFX recovery confirmed");
+                    self.recovery = TcpRecovery::Normal;
+                } else if now >= deadline && !self.writing_graphics {
+                    self.recover_bitmap(id, writer, user_channel_id).await?;
+                }
+                return Ok(());
+            }
+        }
+        // An acknowledged replacement can subsequently wedge. Limit repairs
+        // to one per fallback, and never retire an idle or minimized decoder.
+        if self.udp_graphics.as_ref().and_then(GraphicsTransport::retired_channel).is_some()
+            && self.retired_tcp.is_none()
+        {
+            let waiting = self.gfx_handle.as_ref().and_then(|handle| {
+                let gfx = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let (acked, suspended) = gfx.frame_ack_progress();
+                if suspended || acked == 0 || gfx.frames_in_flight() == 0 ||
+                    self.display_suppressed.load(Ordering::Relaxed) { return None; }
+                Some((gfx.channel_id()?, acked))
+            });
+            if let Some((id, count)) = waiting {
+                let (old, since) = self.tcp_progress.get_or_insert((count, now));
+                if *old != count {
+                    self.tcp_progress = Some((count, now));
+                } else if now.saturating_duration_since(*since) >= Duration::from_secs(4) {
+                    warn!(id, count, "Replacement TCP EGFX stopped acknowledging; rebuilding graphics once");
+                    self.retired_tcp = Some(id);
+                    return self.restart_graphics(id, writer, user_channel_id).await;
+                }
+            } else {
+                self.tcp_progress = None;
+            }
+        }
+        // Some reused clients open the DVC without sending capabilities,
+        // or never retire the initial frame. Established sessions can pause
+        // ACKs for a long time and must keep their working decoder.
+        if let Some(handle) = &self.gfx_handle {
+            let (id, waiting) = {
+                let gfx = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let (acked, suspended) = gfx.frame_ack_progress();
+                let tcp = self.udp_graphics.as_ref().and_then(GraphicsTransport::outgoing_udp).is_none();
+                (gfx.channel_id(), tcp && acked == 0 && !suspended && (!gfx.is_ready() || gfx.frames_in_flight() > 0)
+                    && !self.display_suppressed.load(Ordering::Relaxed))
+            };
+            if let Some(id) = id.filter(|_| waiting) {
+                if !self.writing_graphics && now.saturating_duration_since(*self.first_wait.get_or_insert(now)) >= Duration::from_secs(6) {
+                    return self.recover_bitmap(id, writer, user_channel_id).await;
+                }
+            } else {
+                self.first_wait = None;
+            }
+        }
+        let Some(udp) = self.udp_graphics.as_ref() else { return Ok(()) };
+        if let Some(factory) = &self.gfx_factory {
+            factory.set_transport_pressure(if udp.outgoing_udp().is_some() { udp.tunnel.pressure() } else { 0 });
+        }
         if udp.failed(now) {
             return self.reopen_graphics_on_tcp(writer, user_channel_id).await;
         }
-        if udp.can_request() && let Some(channel) = self.egfx_channel() {
+        // Deliver the first desktop and receive its ACK over TCP before
+        // attempting migration. Do not strand the initial IDR behind Soft-Sync.
+        if udp.can_request() && !self.display_suppressed.load(Ordering::Relaxed)
+            && self.gfx_handle.as_ref().is_some_and(|handle| handle.lock().is_ok_and(|gfx| {
+                let (acked, suspended) = gfx.frame_ack_progress();
+                acked > 0 && !suspended
+            })) && let Some(channel) = self.egfx_channel() {
             let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC channel not found")?;
             let request = SvcMessage::from(soft_sync::request(channel).to_vec()).with_flags(ChannelFlags::SHOW_PROTOCOL);
             let message = server_encode_svc_messages(vec![request], static_id, user_channel_id)?;
             writer.write_all(&message).await?;
             if let Some(udp) = self.udp_graphics.as_mut() {
                 udp.requested(channel, now);
-                info!(request_id = udp.request_id, channel, "EGFX Soft-Sync Request sent on TCP");
+                info!(request_id = udp.request_id, channel, "TCP desktop acknowledged; EGFX Soft-Sync Request sent on TCP");
             }
         }
 
         let Some(udp) = self.udp_graphics.as_ref() else { return Ok(()) };
-        let Some(channel) = udp.incoming_udp() else { return Ok(()) };
-        let inbound = udp.tunnel.take_inbound();
-        for packet in inbound {
-            let Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) = decode(&packet) else {
-                warn!(channel, "Unexpected DVC PDU on graphics UDP tunnel");
-                self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
-                break;
-            };
-            if data.channel_id() != channel {
-                warn!(channel, "Received UDP data for an unmigrated DVC");
-                self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
-                break;
-            }
-            if let Some(udp) = self.udp_graphics.as_mut() {
-                udp.record_inbound();
-            }
-            let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
-            let response = match drdynvc.process(&packet) {
-                Ok(response) => response,
-                Err(error) => {
-                    warn!(%error, "Invalid EGFX UDP data");
+        if let Some(channel) = udp.incoming_udp() {
+            let inbound = udp.tunnel.take_inbound();
+            for packet in inbound {
+                let Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) = decode(&packet) else {
+                    warn!(channel, "Unexpected DVC PDU on graphics UDP tunnel");
+                    self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                    break;
+                };
+                if data.channel_id() != channel {
+                    warn!(channel, "Received UDP data for an unmigrated DVC");
                     self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
                     break;
                 }
-            };
-            if !response.is_empty() {
-                let packets = response.iter().map(SvcMessage::encode_unframed_pdu)
-                    .collect::<core::result::Result<Vec<_>, _>>()?;
-                if self.udp_graphics.as_ref().is_some_and(|udp| !udp.tunnel.send(packets)) {
-                    self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
-                    break;
+                if let Some(udp) = self.udp_graphics.as_mut() {
+                    udp.record_inbound();
                 }
+                let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+                let response = match drdynvc.process(&packet) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        warn!(%error, "Invalid EGFX UDP data");
+                        self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                        break;
+                    }
+                };
+                if !response.is_empty() {
+                    let packets = response.iter().map(SvcMessage::encode_unframed_pdu)
+                        .collect::<core::result::Result<Vec<_>, _>>()?;
+                    if self.udp_graphics.as_ref().is_some_and(|udp| !udp.tunnel.send(packets)) {
+                        self.reopen_graphics_on_tcp(writer, user_channel_id).await?;
+                        break;
+                    }
+                }
+            }
+        }
+        // Drain pending client ACKs first. No lock is held across a write
+        // or channel replacement. This also covers clients replying on TCP.
+        if let (Some(udp), Some(handle)) = (self.udp_graphics.as_mut(), self.gfx_handle.as_ref())
+            && udp.outgoing_udp().is_some()
+        {
+            let (acked, suspended, pending) = {
+                let gfx = handle.lock().unwrap_or_else(|e| e.into_inner());
+                let (acked, suspended) = gfx.frame_ack_progress();
+                (acked, suspended, gfx.frames_in_flight())
+            };
+            let waiting = pending != 0 && !suspended && !self.display_suppressed.load(Ordering::Relaxed);
+            if udp.stalled(std::time::Instant::now(), acked, waiting) {
+                warn!(acked, pending, "UDP frame ACK deadline exceeded; switching graphics to TCP");
+                return self.reopen_graphics_on_tcp(writer, user_channel_id).await;
             }
         }
         Ok(())
@@ -1600,20 +1923,45 @@ impl RdpServer {
     #[cfg(feature = "egfx")]
     async fn reopen_graphics_on_tcp(&mut self, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
         let Some(retired) = self.udp_graphics.as_mut().and_then(GraphicsTransport::fallback) else { return Ok(()) };
+        self.restart_graphics(retired, writer, user_channel_id).await
+    }
+
+    #[cfg(feature = "egfx")]
+    async fn restart_graphics(&mut self, retired: u32, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
+        self.tcp_progress = None;
+        self.first_wait = None;
         let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+        if let Some(factory) = &self.gfx_factory { factory.set_transport_pressure(0); }
         // Soft-Sync migrates TCP to UDP. Recover with a new DVC on TCP instead of
         // replaying fragments or switching the old channel back across transports.
         if let Some(handle) = self.gfx_handle.take() {
             dvc::DvcProcessor::close(&mut GfxDvcBridge::new(handle), retired);
         }
-        let (bridge, handle) = self.gfx_factory.as_ref().and_then(|factory| factory.build_server_with_handle())
-            .context("cannot recreate EGFX bridge on TCP")?;
+        // Serialize CLOSE and CREATE. Some clients retain the singleton
+        // graphics endpoint until the CLOSE has been processed.
+        self.recovery = TcpRecovery::Closing(std::time::Instant::now() + Duration::from_millis(180));
         let drdynvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
-        let mut messages: Vec<_> = drdynvc.close_channel(retired).into_iter().collect();
-        messages.push(drdynvc.create_channel(bridge)?);
-        self.gfx_handle = Some(handle);
-        writer.write_all(&server_encode_svc_messages(messages, static_id, user_channel_id)?).await?;
-        info!(retired, "EGFX UDP ended; reopening a fresh graphics channel over TCP");
+        if let Some(close) = drdynvc.close_channel(retired) {
+            writer.write_all(&server_encode_svc_messages(vec![close], static_id, user_channel_id)?).await?;
+        }
+        info!(retired, "Retired EGFX channel before TCP recovery");
+        Ok(())
+    }
+
+    #[cfg(feature = "egfx")]
+    async fn recover_bitmap(&mut self, id: u32, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
+        let static_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+        if let Some(handle) = self.gfx_handle.take() {
+            dvc::DvcProcessor::close(&mut GfxDvcBridge::new(handle), id);
+        }
+        self.recovery = TcpRecovery::Bitmap(id);
+        if let Some(udp) = &self.udp_graphics { udp.tunnel.retire_graphics(); }
+        let dvc = self.get_svc_processor::<dvc::DrdynvcServer>().context("DRDYNVC not open")?;
+        if let Some(close) = dvc.close_channel(id) {
+            writer.write_all(&server_encode_svc_messages(vec![close], static_id, user_channel_id)?).await?;
+        }
+        warn!(id, "No replacement desktop ACK; switching to TCP bitmap updates");
+        if let Some(factory) = &self.gfx_factory { factory.start_bitmap_recovery(); }
         Ok(())
     }
 
@@ -1639,12 +1987,19 @@ impl RdpServer {
         #[cfg(feature = "egfx")]
         let mut udp_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
+        let input_handler = Arc::clone(&self.handler);
         let s = Rc::new(Mutex::new(self));
 
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
             loop {
                 let (action, bytes) = reader.read_pdu().await?;
+                // Fast-path input only needs the input handler. Preserve reader
+                // order without waiting behind a graphics/control write.
+                if matches!(action, Action::FastPath) {
+                    Self::deliver_input(&input_handler, decode(&bytes)?);
+                    continue;
+                }
                 let mut this = this.lock().await;
                 match this
                     .dispatch_pdu(
@@ -1702,20 +2057,84 @@ impl RdpServer {
         let mut ev_receiver = ev_receiver.lock().await;
         let dispatch_events = async move {
             let mut events = Vec::with_capacity(100);
+            let mut batch = EventBatch::default();
+            let mut live: Option<Arc<LiveAudio>> = None;
+            let mut voice = EventBatch::default();
+            let mut voice_events = Vec::with_capacity(1);
+            let mut stats = live_audio::WriteStats::default();
             loop {
-                let nevents = ev_receiver.recv_many(&mut events, 100).await;
-                if nevents == 0 {
-                    debug!("No sever events.. stopping");
-                    break Ok(RunState::Disconnect);
+                let deadline = live.as_ref().and_then(|q| q.deadline());
+                if batch.0.is_empty() {
+                    tokio::select! {
+                        _ = async {
+                            match deadline {
+                                Some(t) => tokio::time::sleep_until(t.into()).await,
+                                None => core::future::pending::<()>().await,
+                            }
+                        } => {},
+                        n = ev_receiver.recv_many(&mut events, 100) => {
+                            if n == 0 { break Ok(RunState::Disconnect); }
+                        }
+                    }
+                    events.retain(|e| {
+                        if let ServerEvent::LiveAudio(q) = e {
+                            live = Some(q.clone());
+                            false
+                        } else { true }
+                    });
                 }
-                while let Ok(ev) = ev_receiver.try_recv() {
-                    events.push(ev);
+                // RDPSND has its own static channel. Service a due wave between
+                // complete TCP records, never inside an MCS/TPKT packet.
+                let now = std::time::Instant::now();
+                if let Some(q) = &live && q.deadline().is_some_and(|t| t <= now) {
+                    let (_, lost) = q.poll(now, &mut voice_events);
+                    {
+                        let mut server = this.lock().await;
+                        server.audio_stale += lost;
+                        server.dispatch_server_events(&mut voice_events, &mut voice, user_channel_id, message_channel_id).await?;
+                    }
+                    if !voice.0.is_empty() {
+                        tokio::time::timeout(Duration::from_secs(10), voice.flush_to(&mut event_writer))
+                            .await.context("TCP audio write stalled")??;
+                        q.written(std::time::Instant::now());
+                        stats.flushed(now);
+                    }
                 }
-                let mut this = this.lock().await;
-                match this
-                    .dispatch_server_events(&mut events, &mut event_writer, user_channel_id, message_channel_id)
-                    .await?
-                {
+                let state = if events.is_empty() {
+                    RunState::Continue
+                } else {
+                    let mut server = this.lock().await;
+                    let state = server.dispatch_server_events(&mut events, &mut batch, user_channel_id, message_channel_id).await?;
+                    #[cfg(feature = "egfx")]
+                    if batch.0.len() > WRITE_QUANTUM && server.gfx_handle.is_some() {
+                        server.writing_graphics = true;
+                    }
+                    state
+                };
+                if !batch.0.is_empty() {
+                    // One bounded quantum per turn. Do not fetch another
+                    // graphics batch until this one is completely written.
+                    tokio::time::timeout(Duration::from_secs(10), batch.flush_part(&mut event_writer))
+                        .await.context("TCP event writer stalled for 10s")??;
+                    if !batch.0.is_empty() {
+                        tokio::task::yield_now().await;
+                    } else {
+                        #[cfg(feature = "egfx")]
+                        {
+                            let mut server = this.lock().await;
+                            if server.writing_graphics {
+                                server.writing_graphics = false;
+                                // The client cannot decode an incomplete IDR.
+                                // Start the ACK grace period at write completion.
+                                server.first_wait = None;
+                                if let TcpRecovery::Awaiting(id, _) = server.recovery {
+                                    server.recovery = TcpRecovery::Awaiting(id, std::time::Instant::now() + Duration::from_secs(4));
+                                }
+                            }
+                        }
+                    }
+                }
+                match state {
                     RunState::Continue => continue,
                     state => break Ok(state),
                 }
@@ -1724,10 +2143,11 @@ impl RdpServer {
 
         #[cfg(feature = "egfx")]
         let dispatch_udp = async {
-            if s.lock().await.udp_graphics.is_none() {
+            let udp = s.lock().await.udp_graphics.is_some();
+            if !udp && s.lock().await.gfx_handle.is_none() {
                 core::future::pending::<()>().await;
             }
-            let mut timer = tokio::time::interval(Duration::from_millis(20));
+            let mut timer = tokio::time::interval(Duration::from_millis(if udp { 20 } else { 250 }));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 timer.tick().await;
@@ -1799,6 +2219,9 @@ impl RdpServer {
         }
 
         self.static_channels = result.static_channels;
+        self.audio_waves = 0;
+        self.audio_stale = 0;
+        self.audio_confirms = 0;
         if !result.reactivation {
             for (_type_id, channel, channel_id) in self.static_channels.iter_mut() {
                 debug!(?channel, ?channel_id, "Start");
@@ -1942,7 +2365,7 @@ impl RdpServer {
             match Action::from_fp_output_header(frame[0]) {
                 Ok(Action::FastPath) => {
                     let input = decode(&frame)?;
-                    self.handle_fastpath(input).await;
+                    Self::deliver_input(&self.handler, input);
                 }
 
                 Ok(Action::X224) => {
@@ -1960,9 +2383,9 @@ impl RdpServer {
         Ok(())
     }
 
-    async fn handle_fastpath(&mut self, input: FastPathInput) {
+    fn deliver_input(input_handler: &SharedInputHandler, input: FastPathInput) {
         for event in input.input_events().iter().copied() {
-            let mut handler = self.handler.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handler = input_handler.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 FastPathInputEvent::KeyboardEvent(flags, key) => {
                     handler.keyboard((key, flags).into());
@@ -2021,7 +2444,7 @@ impl RdpServer {
                 rdp::headers::ShareDataPdu::SuppressOutput(pdu) => {
                     let suppress = pdu.desktop_rect.is_none();
                     self.display_suppressed.store(suppress, Ordering::Relaxed);
-                    debug!(suppress, "client suppress-output state changed");
+                    info!(suppress, "client suppress-output state changed");
                 }
 
                 // Client asks the server to redraw a rectangle — typical on
@@ -2032,8 +2455,10 @@ impl RdpServer {
                 // this; clearing here is belt-and-braces against clients
                 // that send only one of the two.)
                 rdp::headers::ShareDataPdu::RefreshRectangle(_) => {
+                    #[cfg(feature = "egfx")]
+                    if let Some(factory) = &self.gfx_factory { factory.refresh_desktop(); }
                     if self.display_suppressed.swap(false, Ordering::Relaxed) {
-                        debug!("client RefreshRectangle cleared suppress-output state");
+                        info!("client RefreshRectangle cleared suppress-output state");
                     }
                 }
 
@@ -2096,8 +2521,8 @@ impl RdpServer {
         {
             return false;
         }
-        let Some(udp) = self.udp_graphics.as_mut() else { return false };
         if body.first() == Some(&soft_sync::RESPONSE) {
+            let Some(udp) = self.udp_graphics.as_mut() else { return false };
             if let Some(receive_on_udp) = soft_sync::response_uses_udp(body)
                 && let Some(channel) = udp.confirm_soft_sync(receive_on_udp)
             {
@@ -2105,7 +2530,18 @@ impl RdpServer {
             }
             return true;
         }
-        udp.retired_channel().is_some_and(|retired| {
+        if let Some(id) = self.retired_tcp {
+            if matches!(decode::<dvc::pdu::DrdynvcClientPdu>(body),
+                Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) if data.channel_id() == id) { return true; }
+        }
+        if let TcpRecovery::Bitmap(id) = self.recovery {
+            match decode::<dvc::pdu::DrdynvcClientPdu>(body) {
+                Ok(dvc::pdu::DrdynvcClientPdu::Data(d)) if d.channel_id() == id => return true,
+                Ok(dvc::pdu::DrdynvcClientPdu::Create(c)) if c.channel_id() == id => return true,
+                _ => {}
+            }
+        }
+        self.udp_graphics.as_ref().and_then(GraphicsTransport::retired_channel).is_some_and(|retired| {
             matches!(decode::<dvc::pdu::DrdynvcClientPdu>(body), Ok(dvc::pdu::DrdynvcClientPdu::Data(data)) if data.channel_id() == retired)
         })
     }
@@ -2137,15 +2573,27 @@ impl RdpServer {
                 }
 
                 #[cfg(feature = "egfx")]
-                if self.udp_graphics.is_some()
+                if (self.udp_graphics.is_some() || matches!(self.recovery, TcpRecovery::Bitmap(_)))
                     && self.get_channel_id_by_type::<dvc::DrdynvcServer>() == Some(data.channel_id)
                     && self.handle_graphics_transport_pdu(&data.user_data)
                 {
                     return Ok(false);
                 }
 
+                // Count only complete, single-fragment SNDC_WAVECONFIRM
+                // messages (8 byte SVC header and 8 byte sound PDU).
+                let confirm = data.user_data.len() == 16
+                    && data.user_data[4] & 3 == 3
+                    && data.user_data[8] == 0x05
+                    && self.get_channel_id_by_type::<RdpsndServer>() == Some(data.channel_id);
                 if let Some(svc) = self.static_channels.get_by_channel_id_mut(data.channel_id) {
                     let response_pdus = svc.process(&data.user_data)?;
+                    if confirm {
+                        self.audio_confirms += 1;
+                        if self.audio_confirms == 1 {
+                            info!("RDPSND first wave confirmed");
+                        }
+                    }
                     let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)?;
                     writer.write_all(&response).await?;
                 } else {
@@ -2322,6 +2770,80 @@ async fn send_access_denied(
     let msg = encode_vec(&X224(pdu))?;
     writer.write_all(&msg).await?;
     Ok(())
+}
+
+// Complete RDP PDUs may share one TCP write. Never split a PDU or
+// enqueue another batch while the previous TCP write is pending.
+#[derive(Default)]
+struct EventBatch(Vec<u8>, usize);
+
+const WRITE_QUANTUM: usize = 16 * 1024;
+
+fn tcp_quantum(buf: &[u8]) -> usize {
+    // The event path is normally TPKT. Unknown framing stays atomic.
+    if buf.len() <= WRITE_QUANTUM { return buf.len(); }
+    let mut end = 0;
+    while end < buf.len() {
+        let rem = &buf[end..];
+        if rem.len() < 4 || rem[..2] != [3, 0] { return buf.len(); }
+        let len = usize::from(u16::from_be_bytes([rem[2], rem[3]]));
+        if len < 4 || len > rem.len() { return buf.len(); }
+        if end + len > WRITE_QUANTUM { return if end == 0 { len } else { end }; }
+        end += len;
+    }
+    end
+}
+
+#[test]
+fn tcp_slices_only_between_complete_records() {
+    let mut packet = vec![0; 1600];
+    packet[..4].copy_from_slice(&[3, 0, 6, 64]);
+    let stream = packet.repeat(177);
+    let mut rest = stream.as_slice();
+    while !rest.is_empty() {
+        let n = tcp_quantum(rest);
+        assert!(n > 0 && n <= WRITE_QUANTUM && n % 1600 == 0);
+        rest = &rest[n..];
+    }
+    assert_eq!(tcp_quantum(&[0; 20000]), 20000);
+}
+
+impl FramedWrite for EventBatch {
+    type WriteAllFut<'a> = std::future::Ready<std::io::Result<()>>;
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> Self::WriteAllFut<'a> {
+        self.0.extend_from_slice(buf);
+        std::future::ready(Ok(()))
+    }
+}
+
+impl EventBatch {
+    async fn flush_part(&mut self, writer: &mut impl FramedWrite) -> std::io::Result<()> {
+        let n = tcp_quantum(&self.0[self.1..]);
+        let start = std::time::Instant::now();
+        writer.write_all(&self.0[self.1..self.1+n]).await?;
+        self.1 += n;
+        if start.elapsed() >= Duration::from_millis(100) {
+            warn!(elapsed_ms = ?start.elapsed().as_millis(), bytes = n, remaining = self.0.len()-self.1, "Slow RDP TCP quantum");
+        }
+        if self.1 == self.0.len() {
+            self.0.clear();
+            self.1 = 0;
+            if self.0.capacity() > 2 * 1024 * 1024 { self.0 = Vec::new(); }
+        }
+        Ok(())
+    }
+    async fn flush_to(&mut self, writer: &mut impl FramedWrite) -> std::io::Result<()> {
+        if self.0.is_empty() { return Ok(()); }
+        let start = std::time::Instant::now();
+        writer.write_all(&self.0).await?;
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            warn!(elapsed_ms = ?elapsed.as_millis(), bytes = self.0.len(), "Slow RDP event TCP write");
+        }
+        self.0.clear();
+        if self.0.capacity() > 2 * 1024 * 1024 { self.0 = Vec::new(); }
+        Ok(())
+    }
 }
 
 struct SharedWriter<'w, W: FramedWrite> {

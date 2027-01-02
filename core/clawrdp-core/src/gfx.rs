@@ -36,6 +36,12 @@ impl ServerEventSender for GfxFactory {
 }
 
 impl GfxServerFactory for GfxFactory {
+    fn set_transport_pressure(&self, level: u8) { self.hub.set_pressure(level); }
+
+    fn refresh_desktop(&self) { self.hub.invalidate_desktop(); }
+
+    fn start_bitmap_recovery(&self) { self.hub.start_bitmap(); }
+
     fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(GfxHandler {
             hub: Arc::clone(&self.hub),
@@ -125,7 +131,11 @@ impl GraphicsPipelineHandler for GfxHandler {
         self.hub.on_ready(avc);
     }
 
-    fn on_frame_ack(&mut self, frame_id: u32, _queue_depth: u32, _total_frames_decoded: u32) {
+    fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, total_frames_decoded: u32) {
+        self.hub.ack_suspended.store(queue_depth == u32::MAX, std::sync::atomic::Ordering::Release);
+        if frame_id < 3 || frame_id % 300 == 0 {
+            info!(frame_id, queue_depth, total_frames_decoded, "Client EGFX decode report");
+        }
         self.hub.on_frame_ack(frame_id);
     }
 

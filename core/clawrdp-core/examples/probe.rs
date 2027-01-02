@@ -435,14 +435,17 @@ async fn egfx_audio_demo(
     use std::sync::atomic::{AtomicU64, Ordering};
     let recorder = desktop_probe_recorder();
     let (bytes, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let rate = if std::env::var("CLAWRDP_PROBE_RATE").as_deref() == Ok("44100") { 44_100 } else { 48_000 };
     let probe = AudioProbe {
+        previous: None,
+        timing: std::env::var_os("CLAWRDP_PROBE_TIMING").is_some(),
         bytes: Arc::clone(&bytes),
         peak: Arc::clone(&peak),
         formats: vec![ironrdp_rdpsnd::pdu::AudioFormat {
             format: ironrdp_rdpsnd::pdu::WaveFormat::PCM,
             n_channels: 2,
-            n_samples_per_sec: 48_000,
-            n_avg_bytes_per_sec: 192_000,
+            n_samples_per_sec: rate,
+            n_avg_bytes_per_sec: rate * 4,
             n_block_align: 4,
             bits_per_sample: 16,
             data: None,
@@ -579,6 +582,8 @@ async fn mobile_demo(
 
 #[derive(Debug)]
 struct AudioProbe {
+    previous: Option<(u32, Instant)>,
+    timing: bool,
     bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
     formats: Vec<ironrdp_rdpsnd::pdu::AudioFormat>,
@@ -598,6 +603,32 @@ impl ironrdp_rdpsnd::client::RdpsndClientHandler for AudioProbe {
             .map(|s| u64::from(i16::from_le_bytes(*s).unsigned_abs()))
             .max()
             .unwrap_or(0);
+        if self.timing {
+            let now = Instant::now();
+            let (step, arrival) = self.previous.map_or((0, 0), |(ts, at)| {
+                (_ts.wrapping_sub(ts), now.duration_since(at).as_micros())
+            });
+            self.previous = Some((_ts, now));
+            // Optional stereo calibration signal. Report normalized energy
+            // at the two reference frequencies, never raw samples.
+            if std::env::var_os("CLAWRDP_PROBE_REFERENCE").is_some() {
+                let rate = f64::from(self.formats[0].n_samples_per_sec);
+                let power = |offset: usize, hz: f64| {
+                    let (mut x, mut y, mut energy) = (0.0, 0.0, 0.0);
+                    for (i, frame) in data.chunks_exact(4).enumerate() {
+                        let s = f64::from(i16::from_le_bytes([frame[offset], frame[offset + 1]]));
+                        let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / rate).sin_cos();
+                        x += s * sin;
+                        y += s * cos;
+                        energy += s * s;
+                    }
+                    2.0 * (x*x + y*y) / (energy * (data.len()/4) as f64).max(1.0)
+                };
+                println!("reference {:.4} {:.4}", power(0, 800.0), power(2, 1150.0));
+            }
+            // Only transport counters, no captured audio content.
+            println!("wave frames={} step_ms={step} arrival_us={arrival} active={}", data.len() / 4, peak > 10);
+        }
         self.peak.fetch_max(peak, Ordering::Relaxed);
     }
     fn set_volume(&mut self, _v: ironrdp_rdpsnd::pdu::VolumePdu) {}
@@ -617,14 +648,17 @@ async fn audio_demo(
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     let (bytes, peak) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let rate = if std::env::var("CLAWRDP_PROBE_RATE").as_deref() == Ok("44100") { 44_100 } else { 48_000 };
     let probe = AudioProbe {
+        previous: None,
+        timing: std::env::var_os("CLAWRDP_PROBE_TIMING").is_some(),
         bytes: Arc::clone(&bytes),
         peak: Arc::clone(&peak),
         formats: vec![ironrdp_rdpsnd::pdu::AudioFormat {
             format: ironrdp_rdpsnd::pdu::WaveFormat::PCM,
             n_channels: 2,
-            n_samples_per_sec: 48_000,
-            n_avg_bytes_per_sec: 192_000,
+            n_samples_per_sec: rate,
+            n_avg_bytes_per_sec: rate * 4,
             n_block_align: 4,
             bits_per_sample: 16,
             data: None,
